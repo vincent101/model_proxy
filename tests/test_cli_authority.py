@@ -876,18 +876,132 @@ class AuthorityObservationTests(unittest.TestCase):
             self.assertEqual(capture.call_args_list, [mock.call(snapshot), mock.call(new_snapshot)])
             sleep.assert_called_once_with(0.01)
 
-    def test_restart_ledger_preflight_never_retries_unknown_or_acl_failure(self):
+    def test_ledger_identity_differs_requires_provable_replacement(self):
+        identity = SimpleNamespace(exists=True, canonical="/fake/totals", device=10, inode=20)
+        snapshot = mock.Mock()
+        snapshot.as_dict.return_value = {"totals": identity}
+        with mock.patch.object(authority_module.os, "lstat") as lstat:
+            identity.exists = False
+            self.assertFalse(authority_module._ledger_identity_differs(snapshot))
+            lstat.assert_not_called()
+
+            identity.exists = True
+            lstat.side_effect = OSError("fake denial")
+            self.assertFalse(authority_module._ledger_identity_differs(snapshot))
+
+            lstat.side_effect = None
+            lstat.return_value = SimpleNamespace(st_dev=10, st_ino=20)
+            del identity.device
+            self.assertFalse(authority_module._ledger_identity_differs(snapshot))
+            identity.device = 10
+            self.assertFalse(authority_module._ledger_identity_differs(snapshot))
+            for device, inode in ((11, 20), (10, 21)):
+                with self.subTest(device=device, inode=inode):
+                    lstat.return_value = SimpleNamespace(st_dev=device, st_ino=inode)
+                    self.assertTrue(authority_module._ledger_identity_differs(snapshot))
+
+            snapshot.as_dict.return_value = {}
+            self.assertFalse(authority_module._ledger_identity_differs(snapshot))
+
+    def test_restart_ledger_preflight_retries_unverified_replaced_identity(self):
+        Path(self.paths["totals"]).write_bytes(b"fake ledger")
+        lease, instance, records, snapshot, config, runtime, listen = self._mock_stale_lease()
+        identity = snapshot.as_dict()["totals"]
+        current = (config, runtime, listen, snapshot)
+        changed_stat = SimpleNamespace(st_dev=identity.device, st_ino=identity.inode + 1)
+        with mock.patch.object(lease, "_configuration", return_value=current), \
+                mock.patch.object(authority_module.os, "lstat", return_value=changed_stat) as lstat, \
+                mock.patch.object(authority_module, "_capture_restart_ledger",
+                    side_effect=[PreflightError("ledger_unverified", "fake replacement"), None]) as capture, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            lease._preflight_restart_ledger(current, records)
+            self.assertEqual(capture.call_args_list, [mock.call(snapshot), mock.call(snapshot)])
+            lstat.assert_called_once_with(identity.canonical)
+            sleep.assert_called_once_with(0.01)
+
+    def test_restart_ledger_preflight_detects_real_atomic_replacement(self):
+        from core.server import _capture_migration_ledger
+        ledger = Path(self.paths["totals"])
+        bucket = {"requests": 0, "ok": 0, "fail": 0, "sum_ms": 0, "combos": {}}
+        content = json.dumps({"version": 2, "total": bucket, "days": {},
+                              "months_archive": {}}).encode()
+        ledger.write_bytes(content)
+        ledger.chmod(0o600)
         lease, instance, records, snapshot, config, runtime, listen = self._mock_stale_lease()
         current = (config, runtime, listen, snapshot)
+        replacement = ledger.with_name("fake-replacement")
+        replacement.write_bytes(content)
+        replacement.chmod(0o600)
+        real_lstat = os.lstat
+        outcomes = []
+
+        def replace_before_capture(snapshot_arg):
+            if not outcomes:
+                os.replace(replacement, ledger)
+            try:
+                result = _capture_migration_ledger(snapshot_arg)
+            except PreflightError as exc:
+                outcomes.append((exc.code, exc.__context__))
+                raise
+            outcomes.append(("captured", result))
+            return result
+
+        def fresh_configuration(_port):
+            fresh = mock.Mock()
+            fresh.as_dict.return_value = inspect_runtime_identities(self.root, self.paths).as_dict()
+            return (config, runtime, listen, fresh)
+
+        checked_paths = []
+        def tracked_lstat(path):
+            checked_paths.append(path)
+            return real_lstat(path)
+
+        with mock.patch.object(lease, "_configuration", side_effect=fresh_configuration), \
+                mock.patch.object(authority_module, "_capture_restart_ledger",
+                                  side_effect=replace_before_capture) as capture, \
+                mock.patch.object(authority_module.os, "lstat", side_effect=tracked_lstat), \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            lease._preflight_restart_ledger(current, records)
+        self.assertEqual(outcomes[0], ("ledger_unverified", None))
+        self.assertEqual(outcomes[1][0], "captured")
+        self.assertEqual(capture.call_count, 2)
+        self.assertIn(str(ledger), checked_paths)
+        sleep.assert_called_once_with(0.01)
+
+    def test_restart_ledger_preflight_unverified_replacement_exhaustion_preserves_error(self):
+        Path(self.paths["totals"]).write_bytes(b"fake ledger")
+        lease, instance, records, snapshot, config, runtime, listen = self._mock_stale_lease()
+        identity = snapshot.as_dict()["totals"]
+        current = (config, runtime, listen, snapshot)
+        changed_stat = SimpleNamespace(st_dev=identity.device, st_ino=identity.inode + 1)
+        error = PreflightError("ledger_unverified", "fake replacement")
+        with mock.patch.object(lease, "_configuration", return_value=current), \
+                mock.patch.object(authority_module.os, "lstat", return_value=changed_stat), \
+                mock.patch.object(authority_module, "_capture_restart_ledger", side_effect=error) as capture, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(PreflightError) as caught:
+                lease._preflight_restart_ledger(current, records)
+            self.assertIs(caught.exception, error)
+            self.assertEqual(caught.exception.code, "ledger_unverified")
+            self.assertEqual(capture.call_count, 4)
+            self.assertEqual(sleep.call_count, 3)
+
+    def test_restart_ledger_preflight_never_retries_unknown_or_acl_failure(self):
+        Path(self.paths["totals"]).write_bytes(b"fake ledger")
+        lease, instance, records, snapshot, config, runtime, listen = self._mock_stale_lease()
+        identity = snapshot.as_dict()["totals"]
+        current = (config, runtime, listen, snapshot)
+        matching_stat = SimpleNamespace(st_dev=identity.device, st_ino=identity.inode)
         for code in ("ledger_unverified", "protection_unavailable", "filesystem_unverified"):
+            error = PreflightError(code, "fake denial")
             with self.subTest(code=code), \
                     mock.patch.object(lease, "_configuration", return_value=current), \
-                    mock.patch.object(authority_module, "_capture_restart_ledger",
-                        side_effect=PreflightError(code, "fake denial")) as capture, \
+                    mock.patch.object(authority_module.os, "lstat", return_value=matching_stat), \
+                    mock.patch.object(authority_module, "_capture_restart_ledger", side_effect=error) as capture, \
                     mock.patch.object(authority_module.time, "sleep") as sleep:
                 with self.assertRaises(PreflightError) as caught:
                     lease._preflight_restart_ledger(current, records)
-                self.assertEqual(caught.exception.code, code)
+                self.assertIs(caught.exception, error)
                 capture.assert_called_once_with(snapshot)
                 sleep.assert_not_called()
 
@@ -899,11 +1013,26 @@ class AuthorityObservationTests(unittest.TestCase):
             except ConfigSnapshotError:
                 raise PreflightError("ledger_unverified", "fake filesystem denial") from None
         with mock.patch.object(lease, "_configuration", return_value=current), \
+                mock.patch.object(authority_module.os, "lstat", return_value=matching_stat), \
                 mock.patch.object(authority_module, "_capture_restart_ledger", side_effect=unavailable), \
                 mock.patch.object(authority_module.time, "sleep") as sleep:
-            with self.assertRaises(PreflightError):
+            with self.assertRaises(PreflightError) as caught:
                 lease._preflight_restart_ledger(current, records)
+            self.assertEqual(caught.exception.code, "ledger_unverified")
             self.assertEqual(calls, [snapshot])
+            sleep.assert_not_called()
+
+        from core.server import LedgerUnavailable
+        with mock.patch.object(lease, "_configuration", return_value=current), \
+                mock.patch.object(authority_module.os, "lstat", return_value=matching_stat), \
+                mock.patch.object(authority_module, "_capture_restart_ledger",
+                                  return_value=LedgerUnavailable(None)) as capture, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(PreflightError) as caught:
+                lease._preflight_restart_ledger(current, records)
+            self.assertEqual(caught.exception.code, "ledger_unverified")
+            self.assertIn("ledger content is invalid", str(caught.exception))
+            capture.assert_called_once_with(snapshot)
             sleep.assert_not_called()
 
     def test_restart_ledger_rejection_clears_old_authorization_baseline(self):

@@ -381,6 +381,23 @@ class IsolatedMacControlTests(unittest.TestCase):
         self.assertEqual(self.control.off(), 0, self.err.getvalue())
         self.assertIsNotNone(p.poll())
 
+    def test_preflight_error_codes_are_safely_exposed(self):
+        from core.discovery import PreflightError
+        for code in ('ledger_unverified', 'ledger_changed', 'config_unverified',
+                     'config_changed', 'unknown_private_code'):
+            with self.subTest(code=code):
+                self.err.seek(0)
+                self.err.truncate()
+                action = mock.Mock(side_effect=PreflightError(code, 'fake sensitive details'))
+                self.assertEqual(self.control._run('restart', action), 1)
+                suffix = '' if code == 'unknown_private_code' else f' ({code})'
+                self.assertEqual(self.err.getvalue(),
+                    'Error: restart: identity or configuration unavailable'
+                    f'{suffix}; outcome may be unknown.\n')
+                self.assertNotIn('fake sensitive details', self.err.getvalue())
+                self.assertEqual(self.out.getvalue(), '')
+                action.assert_called_once_with(self.auth)
+
     def test_status_formatter_failure_is_sanitized(self):
         self.start()
         with mock.patch('core.cli._format_ops._format_status_from_json',

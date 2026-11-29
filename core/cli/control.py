@@ -403,6 +403,7 @@ class MacControl:
             safe_codes = {'record_changed', 'record_unavailable', 'records_changed',
                           'records_inconsistent', 'protection_changed', 'protection_unavailable',
                           'preflight_changed', 'locks_unverified', 'config_unverified',
+                          'ledger_unverified', 'ledger_changed',
                           'config_changed', 'runtime_changed', 'unknown_path', 'config_conflict',
                           'log_write_unverified', 'installation_changed',
                           'installation_identity_unverified', 'volume_identity_unavailable',
