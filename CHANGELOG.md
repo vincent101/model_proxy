@@ -2,6 +2,55 @@
 
 ## 未发布
 
+### 修复 restart 因统计账本原子替换而偶发失败
+
+**现象**：`restart` 约 2% 概率报
+`Error: restart: identity or configuration unavailable; outcome may be unknown.`，再执行一次即成功。
+
+**根因**：服务端每处理一笔请求就原子重写 `.runtime/model_proxy_totals.json`
+（实测 8s 内 inode 换 3 次）。`restart` 前置的 `_preflight_restart_ledger`
+读该文件时若正好跨过替换点，`_capture_migration_ledger` 的
+`(st_dev, st_ino)` 比对失败，抛无 `__context__` 的 `ledger_unverified`。
+该函数只把 `ledger_changed`、或「`ledger_unverified` 且 `__context__` 为
+`ConfigSnapshotError(config_unstable)`」视为可重试瞬时故障，inode 变更这条
+路径不满足 → 不重试 → 冒泡成通用错误。另外 `core/cli/control.py` 的
+`safe_codes` 白名单缺这两个码，真实错误码被吞掉。
+
+**改法**：
+- `core/cli/authority.py`：新增 `_ledger_identity_differs(snapshot)`，
+  仅在「磁盘上的 device/inode 与所持快照不一致」时返回 True（不存在、
+  `lstat` 失败、缺字段一律 False，保持 fail-closed），并把它纳入
+  `ledger_unverified` 的重试判定。末轮仍原样抛出 `ledger_unverified`。
+- `core/cli/control.py`：`safe_codes` 补 `ledger_unverified`、`ledger_changed`，
+  失败时输出 `(... (ledger_unverified))` 便于一眼区分账本竞态与配置损坏。
+
+**边界**：`_capture_restart_ledger` 返回 `LedgerUnavailable`（内容损坏）时
+身份是匹配的，helper 返回 False → 仍不重试、仍拒绝停止运行实例，原语义不变。
+重试后会用新快照重新校验路径、listen、账本稳定性，等价于「身份变了一次
+然后稳定」，即一次合法的原子替换。
+
+**验证**：真实生产账本上 A/B 各 150 次前置检查，基线 1.3% 失败、修复后 0；
+新增 `os.replace` 真实原子替换用例复现无 `__context__` 的竞态。
+
+### 补齐协议转换链路的正文错误识别与冷却
+
+a2r / r2a 此前只在 PASSTHROUGH 流式路径做正文错误判定，转换链路上游
+HTTP 200 但正文是「额度已使用完毕」等语义错误时既不识别也不冷却，坏
+supply 会被反复选中。
+
+- `core/translate.py`：两个 adapter 各加 `_body_*` 旁路采集与
+  `body_text_state()`，复用 `_BODY_TEXT_ACCUM_CAP`；tool/thinking 结构标记只升不降。
+- `core/server.py`：`_maybe_body_error_cooldown` 放宽为接受带
+  `body_text_state()` 的对象；副作用抽到 `_apply_body_error_cooldown`，
+  幂等键改为 `(attempts, supply)`——旧护栏用非空 `body_error` 会阻断换供给
+  后的冷却。两个转换 writer 在 `finally` 收口（close 异常就地告警，避免冒泡
+  覆盖 `body_error` 证据）；非流式 a2r / r2a 一并补齐。
+- `_extract_body_error_text` 新增仅关键字 `upstream_protocol`，默认 `None`
+  与旧逻辑等价；`responses` 走 `output[].content[].text`。
+
+只做收口后冷却：不前置缓冲、不延后首 token、不重试当前请求。a2c 未接线
+（当前无 chat supply）。
+
 ### Windows 测试覆盖缺口清零（11 → 0）
 
 **背景**：平台范围清单上线后还剩 11 项「跨平台逻辑、夹具绑定 POSIX」的缺口。

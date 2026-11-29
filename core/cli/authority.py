@@ -133,6 +133,24 @@ def _read_retry(operation):
             time.sleep(0.01)
 
 
+def _ledger_identity_differs(snapshot):
+    """True only when the recorded totals identity no longer matches disk.
+
+    The running server rewrites the ledger atomically, so a replacement
+    between the identity snapshot and the ledger capture is a transient
+    race, not a broken installation. Anything unprovable returns False so
+    the caller keeps its fail-closed behaviour.
+    """
+    try:
+        identity = snapshot.as_dict()["totals"]
+        if not identity.exists:
+            return False
+        current = os.lstat(identity.canonical)
+        return (current.st_dev, current.st_ino) != (identity.device, identity.inode)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _capture_restart_ledger(snapshot):
     """Use the server's read-only ledger contract, imported only on restart."""
     try:
@@ -1643,10 +1661,13 @@ class MacAuthorityLease(_InitializationLease):
                         "ledger content is invalid; refusing to stop the running instance")
             except PreflightError as exc:
                 cause = exc.__context__
+                # LedgerUnavailable with matching identity is invalid content,
+                # not a proven race, and must still fail without retrying.
                 changed = (exc.code == "ledger_changed"
-                           or exc.code == "ledger_unverified"
-                           and type(cause) is ConfigSnapshotError
-                           and cause.code == "config_unstable")
+                           or (exc.code == "ledger_unverified"
+                               and ((type(cause) is ConfigSnapshotError
+                                     and cause.code == "config_unstable")
+                                    or _ledger_identity_differs(current[-1]))))
                 if not changed or attempt == 3:
                     raise
             else:
