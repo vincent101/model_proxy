@@ -2583,3 +2583,82 @@ class TestARToolStrictFidelity(unittest.TestCase):
                 "tools": [tool]}
         pt.anthropic_to_responses_request(body)
         self.assertNotIn("strict", tool)
+
+class TestConversionBodyTextState(unittest.TestCase):
+    """Side-channel evidence does not change conversion or duplicate snapshots."""
+
+    def test_r2a_accumulates_across_blocks_and_stops_after_terminal(self):
+        a = pt.AnthropicToResponsesStreamAdapter('m')
+        self.assertEqual(a.body_text_state(), ('', 0, False))
+        # Even out-of-order text is evidence, independent of message conversion state.
+        a.feed('content_block_delta', {'delta': {'type': 'text_delta', 'text': '额'}})
+        for text in ('度已', '使用完毕'):
+            a.feed('content_block_start', {'content_block': {'type': 'text'}})
+            a.feed('content_block_delta', {'delta': {'type': 'text_delta', 'text': text}})
+            a.feed('content_block_stop', {})
+        self.assertEqual(a.body_text_state(), ('额度已使用完毕', 7, False))
+        a.feed('message_stop', {})
+        a.feed('content_block_delta', {'delta': {'type': 'text_delta', 'text': 'late'}})
+        self.assertEqual(a.body_text_state(), ('额度已使用完毕', 7, False))
+
+    def test_a2r_accumulates_deltas_not_done_or_completed_snapshots(self):
+        a = pt.ResponsesToAnthropicStreamAdapter({}, 'm')
+        self.assertEqual(a.body_text_state(), ('', 0, False))
+        a.feed('response.output_item.added', {'item': {'type': 'message'}})
+        for text in ('额度', '已使用', '完毕'):
+            a.feed('response.output_text.delta', {'delta': text})
+        a.feed('response.output_text.done', {'text': '额度已使用完毕'})
+        a.feed('response.content_part.done', {'part': {'type': 'output_text', 'text': '额度已使用完毕'}})
+        a.feed('response.output_item.done', {'item': {'type': 'message', 'content': [{'text': '额度已使用完毕'}]}})
+        a.feed('response.completed', {'response': {'status': 'completed', 'output': [{'type': 'message', 'content': [{'text': '额度已使用完毕'}]}]}})
+        a.feed('response.output_text.delta', {'delta': 'late'})
+        self.assertEqual(a.body_text_state(), ('额度已使用完毕', 7, False))
+
+    def test_length_cap_and_non_strings_for_both_adapters(self):
+        for adapter in (pt.AnthropicToResponsesStreamAdapter(), pt.ResponsesToAnthropicStreamAdapter()):
+            with self.subTest(adapter=type(adapter).__name__):
+                adapter._accumulate_body_text(None)
+                adapter._accumulate_body_text('中' * 9999)
+                adapter._accumulate_body_text('文')
+                self.assertEqual(adapter.body_text_state(), ('中' * 9999 + '文', 10000, False))
+                adapter._accumulate_body_text('余')
+                self.assertEqual(adapter.body_text_state(), ('中' * 9999 + '文', 10001, False))
+
+    def test_r2a_preserves_evidence_before_creation_error_and_malformed_semantics(self):
+        a = pt.AnthropicToResponsesStreamAdapter()
+        with patch.object(a, '_ensure_created', side_effect=RuntimeError('creation failed')):
+            with self.assertRaisesRegex(RuntimeError, 'creation failed'):
+                a.feed('content_block_delta', {'delta': {'type': 'text_delta', 'text': '额度已使用完毕'}})
+        self.assertEqual(a.body_text_state(), ('额度已使用完毕', 7, False))
+        b = pt.AnthropicToResponsesStreamAdapter()
+        with self.assertRaises(AttributeError):
+            b.feed('content_block_delta', {'delta': ['malformed']})
+        self.assertTrue(b.sent_created)
+        self.assertEqual(b.body_text_state(), ('', 0, False))
+
+    def test_r2a_structures_and_out_of_order_deltas_are_conservative(self):
+        for kind in ('tool_use', 'thinking', 'redacted_thinking'):
+            with self.subTest(kind=kind):
+                a = pt.AnthropicToResponsesStreamAdapter()
+                a.feed('content_block_start', {'content_block': {'type': kind, 'id': 'x', 'name': 'f'}})
+                a.feed('content_block_stop', {})
+                self.assertTrue(a.body_text_state()[2])
+        for kind in ('input_json_delta', 'thinking_delta', 'signature_delta'):
+            with self.subTest(kind=kind):
+                a = pt.AnthropicToResponsesStreamAdapter()
+                a.feed('content_block_delta', {'delta': {'type': kind, 'text': 'not body'}})
+                self.assertEqual(a.body_text_state(), ('', 0, True))
+
+    def test_a2r_structures_even_without_added(self):
+        for kind in ('function_call', 'reasoning'):
+            for event in ('response.output_item.added', 'response.output_item.done'):
+                with self.subTest(kind=kind, event=event):
+                    a = pt.ResponsesToAnthropicStreamAdapter()
+                    a.feed(event, {'item': {'type': kind, 'id': 'x', 'call_id': 'c', 'name': 'f', 'arguments': '{}'}, 'output_index': 0})
+                    self.assertTrue(a.body_text_state()[2])
+        for event in ('response.reasoning_text.delta', 'response.reasoning_summary_text.delta',
+                      'response.function_call_arguments.delta', 'response.function_call_arguments.done'):
+            with self.subTest(event=event):
+                a = pt.ResponsesToAnthropicStreamAdapter()
+                a.feed(event, {'delta': 'secret', 'arguments': '{}', 'item_id': 'x', 'output_index': 0})
+                self.assertEqual(a.body_text_state(), ('', 0, True))

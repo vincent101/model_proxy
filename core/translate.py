@@ -2208,6 +2208,26 @@ class AnthropicToResponsesStreamAdapter:
         self.completed_items = []                # 已完成的 output item，供 response.completed
         self.cur_reasoning_summary_buf = ""       # reasoning item 正文累积（thinking_delta）
 
+        self._body_text_parts: list[str] = []
+        self._body_stored_len = 0
+        self._body_text_len = 0
+        self._body_saw_tool_or_thinking = False
+
+    def _accumulate_body_text(self, text) -> None:
+        if not isinstance(text, str):
+            return
+        self._body_text_len += len(text)
+        remaining = _BODY_TEXT_ACCUM_CAP - self._body_stored_len
+        if remaining > 0:
+            part = text[:remaining]
+            if part:
+                self._body_text_parts.append(part)
+                self._body_stored_len += len(part)
+
+    def body_text_state(self) -> tuple[str, int, bool]:
+        return ("".join(self._body_text_parts), self._body_text_len,
+                self._body_saw_tool_or_thinking)
+
     # ---- 内部工具 ----
 
     def _emit(self, obj: dict) -> dict:
@@ -2280,6 +2300,20 @@ class AnthropicToResponsesStreamAdapter:
             raise TranslationError("Anthropic SSE payload must be an object", source_type="anthropic",
                                    reason="malformed_stream")
         data = data or {}
+        # Capture raw upstream evidence before conversion can fail.
+        if event_type == "content_block_start":
+            body_block = data.get("content_block")
+            if (isinstance(body_block, dict)
+                    and body_block.get("type") in ("tool_use", "thinking", "redacted_thinking")):
+                self._body_saw_tool_or_thinking = True
+        elif event_type == "content_block_delta":
+            body_delta = data.get("delta")
+            if isinstance(body_delta, dict):
+                delta_type = body_delta.get("type")
+                if delta_type == "text_delta":
+                    self._accumulate_body_text(body_delta.get("text"))
+                elif delta_type in ("input_json_delta", "thinking_delta", "signature_delta"):
+                    self._body_saw_tool_or_thinking = True
         self._ensure_created(events)
 
         if event_type == "message_start":
@@ -3055,6 +3089,26 @@ class ResponsesToAnthropicStreamAdapter:
         self._pending_arguments = []
         self._anonymous_tool = None
 
+        self._body_text_parts: list[str] = []
+        self._body_stored_len = 0
+        self._body_text_len = 0
+        self._body_saw_tool_or_thinking = False
+
+    def _accumulate_body_text(self, text) -> None:
+        if not isinstance(text, str):
+            return
+        self._body_text_len += len(text)
+        remaining = _BODY_TEXT_ACCUM_CAP - self._body_stored_len
+        if remaining > 0:
+            part = text[:remaining]
+            if part:
+                self._body_text_parts.append(part)
+                self._body_stored_len += len(part)
+
+    def body_text_state(self) -> tuple[str, int, bool]:
+        return ("".join(self._body_text_parts), self._body_text_len,
+                self._body_saw_tool_or_thinking)
+
     # ---- 事件构造 helper（复用 Anthropic 事件形态） ----
 
     def _message_start_event(self) -> dict:
@@ -3351,8 +3405,10 @@ class ResponsesToAnthropicStreamAdapter:
             pass
 
         elif event_type == "response.output_item.added":
-            self._ensure_message_start(events)
             item = data.get("item") or {}
+            if isinstance(item, dict) and item.get("type") in ("function_call", "reasoning"):
+                self._body_saw_tool_or_thinking = True
+            self._ensure_message_start(events)
             it = item.get("type")
             if it == "message":
                 # 开一个 text block（时机对齐正向：text 首个 delta 前开亦可，这里 added 时开）
@@ -3366,6 +3422,7 @@ class ResponsesToAnthropicStreamAdapter:
 
         elif event_type in ("response.reasoning_text.delta",           # glm 通道（实测词表）
                             "response.reasoning_summary_text.delta"):  # openai 官方通道
+            self._body_saw_tool_or_thinking = True
             self._ensure_message_start(events)
             txt = data.get("delta", "")
             self._blocks.content("thinking", txt)
@@ -3377,18 +3434,23 @@ class ResponsesToAnthropicStreamAdapter:
                 block["done"] = True
 
         elif event_type == "response.output_text.delta":
+            self._accumulate_body_text(data.get("delta"))
             self._ensure_message_start(events)
             txt = data.get("delta", "")
             self._blocks.content("text", txt)
 
         elif event_type == "response.function_call_arguments.delta":
+            self._body_saw_tool_or_thinking = True
             self._queue_arguments(data, "delta")
 
         elif event_type == "response.function_call_arguments.done":
+            self._body_saw_tool_or_thinking = True
             self._queue_arguments(data, "arguments_done")
 
         elif event_type == "response.output_item.done":
             done_item = data.get("item") or {}
+            if done_item.get("type") in ("function_call", "reasoning"):
+                self._body_saw_tool_or_thinking = True
             if done_item.get("type") == "function_call":
                 self._queue_arguments(data, "item_done")
             elif done_item.get("type") == "reasoning":

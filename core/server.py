@@ -1337,15 +1337,18 @@ def match_body_error(text: str, rules: list | None, *,
     return None
 
 
-def _extract_body_error_text(resp_body: bytes) -> tuple[str, bool]:
+def _extract_body_error_text(
+        resp_body: bytes, *, upstream_protocol: str | None = None) -> tuple[str, bool]:
     """非流式响应的正文错误 text 提取（设计 §2.3 + 复核轻5）。
 
     返回 (text, saw_tool_or_thinking)：
-    - JSON 合法且有 content text 块 → 拼接块文本；content 含 tool_use/thinking 块
-      时置结构标记；
+    - 默认 None 完全保留旧 Anthropic/raw 逻辑：JSON 合法且有 content text 块时
+      拼接块文本；content 含 tool_use/thinking 块时置结构标记。
+    - 显式 anthropic 还排除 redacted_thinking；显式 responses 仅拼接 output
+      中 message 的 output_text/text，function_call/reasoning 均置结构标记。
     - 无 content text（content 空 / 错误文本在 error 等顶层字段 / JSON 解析失败）
       → raw UTF-8 全文兜底（兜底条件是「无 content text」而非仅「解析失败」，
-      覆盖 JSON 合法的错误字段形态）。
+      覆盖 JSON 合法的错误字段形态）；已见到的结构标记仍保留。
     """
     saw = False
     try:
@@ -1353,14 +1356,29 @@ def _extract_body_error_text(resp_body: bytes) -> tuple[str, bool]:
     except Exception:
         return resp_body.decode("utf-8", "replace"), False
     texts: list[str] = []
-    if isinstance(pj, dict):
+    if isinstance(pj, dict) and upstream_protocol == "responses":
+        output = pj.get("output")
+        if isinstance(output, list):
+            for item in output:
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type in ("function_call", "reasoning"):
+                    saw = True
+                elif item_type == "message" and isinstance(item.get("content"), list):
+                    for part in item["content"]:
+                        if (isinstance(part, dict) and part.get("type") in ("output_text", "text")
+                                and isinstance(part.get("text"), str)):
+                            texts.append(part["text"])
+    elif isinstance(pj, dict):
         content = pj.get("content")
         if isinstance(content, list):
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
                 btype = blk.get("type")
-                if btype in ("tool_use", "thinking"):
+                if (btype in ("tool_use", "thinking")
+                        or (upstream_protocol == "anthropic" and btype == "redacted_thinking")):
                     saw = True
                 elif btype == "text" and isinstance(blk.get("text"), str):
                     texts.append(blk["text"])
@@ -1369,11 +1387,12 @@ def _extract_body_error_text(resp_body: bytes) -> tuple[str, bool]:
     return resp_body.decode("utf-8", "replace"), saw
 
 
-def _match_body_error_from_response(resp_body: bytes, rules: list | None) -> str | None:
+def _match_body_error_from_response(
+        resp_body: bytes, rules: list | None, *, upstream_protocol: str | None = None) -> str | None:
     """非流式响应字节 → 命中的虚拟 errorcode（无规则/未命中返回 None）。"""
     if not rules:
         return None
-    text, saw = _extract_body_error_text(resp_body)
+    text, saw = _extract_body_error_text(resp_body, upstream_protocol=upstream_protocol)
     return match_body_error(text, rules, saw_tool_or_thinking=saw, text_len=len(text))
 
 
@@ -3312,40 +3331,45 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             raw_resp_body = resp.read()
                         finally:
                             resp.close()
-                        # ④b 截断检测（原始 responses 响应上判，转换前）
-                        if _maybe_budget_retry(raw_resp_body, target, supply_id):
-                            continue
-                        # 响应转换失败（JSON 非法/转换器异常）→ 合法 Anthropic error，500
+                        body_error_code = _match_body_error_from_response(
+                            raw_resp_body, cs.get_body_error_rules(), upstream_protocol="responses")
                         try:
-                            responses_resp = json.loads(raw_resp_body)
-                            anthropic_resp = pt.responses_to_anthropic_response(
-                                responses_resp, fwd_ctx)
-                        except pt.TranslationError as e:
-                            log.error("ANTHROPIC_TO_RESPONSES response translate failed: %s", e)
+                            # ④b 截断检测（原始 responses 响应上判，转换前）
+                            if body_error_code is None and _maybe_budget_retry(raw_resp_body, target, supply_id):
+                                continue
+                            # 响应转换失败（JSON 非法/转换器异常）→ 合法 Anthropic error，500
+                            try:
+                                responses_resp = json.loads(raw_resp_body)
+                                anthropic_resp = pt.responses_to_anthropic_response(
+                                    responses_resp, fwd_ctx)
+                            except pt.TranslationError as e:
+                                log.error("ANTHROPIC_TO_RESPONSES response translate failed: %s", e)
+                                self._write_buffered_response(
+                                    e.http_status, [], error_body_for_source(
+                                        source, e.http_status, f"proxy translate failed: {e}"))
+                                return
+                            except Exception as e:
+                                log.error("ANTHROPIC_TO_RESPONSES response translate failed: %s", e)
+                                self._write_buffered_response(
+                                    500, [], error_body_for_source(
+                                        source, 500, f"proxy translate failed: {e}"))
+                                return
+                            _u = anthropic_resp.get("usage") or {}
+                            self._acc["usage_in"] = _u.get("input_tokens") or 0
+                            self._acc["usage_out"] = _u.get("output_tokens") or 0
+                            self._acc["stop_reason"] = anthropic_resp.get("stop_reason") or ""
                             self._write_buffered_response(
-                                e.http_status, [], error_body_for_source(
-                                    source, e.http_status, f"proxy translate failed: {e}"))
-                            return
-                        except Exception as e:
-                            log.error("ANTHROPIC_TO_RESPONSES response translate failed: %s", e)
-                            self._write_buffered_response(
-                                500, [], error_body_for_source(
-                                    source, 500, f"proxy translate failed: {e}"))
-                            return
-                        _u = anthropic_resp.get("usage") or {}
-                        self._acc["usage_in"] = _u.get("input_tokens") or 0
-                        self._acc["usage_out"] = _u.get("output_tokens") or 0
-                        self._acc["stop_reason"] = anthropic_resp.get("stop_reason") or ""
-                        self._write_buffered_response(
-                            200, [("Content-Type", "application/json")],
-                            json.dumps(anthropic_resp, ensure_ascii=False).encode("utf-8"))
-                        # 非流式成功也补终态观测，避免 usage 有值但 terminal 字段全空。
-                        try:
-                            self._record_stream_terminal(pt.map_anthropic_terminal(
-                                anthropic_resp.get("stop_reason")))
-                        except pt.TranslationError:
-                            self._record_stream_terminal(pt.TerminalState(
-                                pt.TerminalStatus.FAILED, "upstream_error"))
+                                200, [("Content-Type", "application/json")],
+                                json.dumps(anthropic_resp, ensure_ascii=False).encode("utf-8"))
+                            # 非流式成功也补终态观测，避免 usage 有值但 terminal 字段全空。
+                            try:
+                                self._record_stream_terminal(pt.map_anthropic_terminal(
+                                    anthropic_resp.get("stop_reason")))
+                            except pt.TranslationError:
+                                self._record_stream_terminal(pt.TerminalState(
+                                    pt.TerminalStatus.FAILED, "upstream_error"))
+                        finally:
+                            self._apply_body_error_cooldown(body_error_code)
                     return
 
                 # RESPONSES_TO_ANTHROPIC：anthropic 响应 → Responses
@@ -3365,34 +3389,39 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         raw_resp_body = resp.read()
                     finally:
                         resp.close()
-                    # ④b 截断检测（原始 anthropic 响应上判，转换前）
-                    if _maybe_budget_retry(raw_resp_body, target, supply_id):
-                        continue
-                    # 响应转换失败（JSON 非法/转换器异常）→ 合法 Responses error，500（反向规格 §5.1）
+                    body_error_code = _match_body_error_from_response(
+                        raw_resp_body, cs.get_body_error_rules(), upstream_protocol="anthropic")
                     try:
-                        anthropic_resp = json.loads(raw_resp_body)
-                        responses_resp = pt.anthropic_to_responses_response(
-                            anthropic_resp, target_model or "",
-                            reasoning_effort=_r_effort, tools_echo=_tools_echo)
-                    except pt.TranslationError as e:
-                        log.error("RESPONSES_TO_ANTHROPIC response translate failed: %s", e)
+                        # ④b 截断检测（原始 anthropic 响应上判，转换前）
+                        if body_error_code is None and _maybe_budget_retry(raw_resp_body, target, supply_id):
+                            continue
+                        # 响应转换失败（JSON 非法/转换器异常）→ 合法 Responses error，500（反向规格 §5.1）
+                        try:
+                            anthropic_resp = json.loads(raw_resp_body)
+                            responses_resp = pt.anthropic_to_responses_response(
+                                anthropic_resp, target_model or "",
+                                reasoning_effort=_r_effort, tools_echo=_tools_echo)
+                        except pt.TranslationError as e:
+                            log.error("RESPONSES_TO_ANTHROPIC response translate failed: %s", e)
+                            self._write_buffered_response(
+                                e.http_status, [], error_body_for_source(
+                                    source, e.http_status, f"proxy translate failed: {e}"))
+                            return
+                        except Exception as e:
+                            log.error("RESPONSES_TO_ANTHROPIC response translate failed: %s", e)
+                            self._write_buffered_response(
+                                500, [], error_body_for_source(
+                                    source, 500, f"proxy translate failed: {e}"))
+                            return
+                        _u = responses_resp.get("usage") or {}
+                        self._acc["usage_in"] = _u.get("input_tokens") or 0
+                        self._acc["usage_out"] = _u.get("output_tokens") or 0
+                        self._acc["stop_reason"] = anthropic_resp.get("stop_reason") or ""
                         self._write_buffered_response(
-                            e.http_status, [], error_body_for_source(
-                                source, e.http_status, f"proxy translate failed: {e}"))
-                        return
-                    except Exception as e:
-                        log.error("RESPONSES_TO_ANTHROPIC response translate failed: %s", e)
-                        self._write_buffered_response(
-                            500, [], error_body_for_source(
-                                source, 500, f"proxy translate failed: {e}"))
-                        return
-                    _u = responses_resp.get("usage") or {}
-                    self._acc["usage_in"] = _u.get("input_tokens") or 0
-                    self._acc["usage_out"] = _u.get("output_tokens") or 0
-                    self._acc["stop_reason"] = anthropic_resp.get("stop_reason") or ""
-                    self._write_buffered_response(
-                        200, [("Content-Type", "application/json")],
-                        json.dumps(responses_resp, ensure_ascii=False).encode("utf-8"))
+                            200, [("Content-Type", "application/json")],
+                            json.dumps(responses_resp, ensure_ascii=False).encode("utf-8"))
+                    finally:
+                        self._apply_body_error_cooldown(body_error_code)
                 return
 
             # while 循环仅在 route_exhausted=True 时 break 到此处（其余分支均直接
@@ -3882,34 +3911,46 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             self._maybe_body_error_cooldown(observer)
 
     def _maybe_body_error_cooldown(self, observer) -> None:
-        """流式收口正文错误判定 + 跨请求冷却（_write_streaming_response 专用）。
+        """流式收口正文错误判定并转交跨请求冷却。
 
-        命中 → cd.cooldown(supply_id, secs, code)（supply_id 取 _acc["supply"]，
-        复核轻7：本函数无 supply_id 参数，:2094 每轮 attempt 已写入）+ ACCESS
-        body_error 字段 + log.warning；未配 cooldown → _record_unconfigured 只记
-        不冷却（对齐 HTTPError 语义）。不补 error 事件、不改已透传字节、不重试。
-        直接构造的测试 handler 可能无 server/config_store（同 stream_health_store
-        的 getattr 容忍先例）；无规则时零行为。
+        按顺序读取规则、取 observer 的正文状态并匹配，再转交
+        _apply_body_error_cooldown；无 observer、无 acc 或无规则时零行为。
+        命中供给取 _acc["supply"]（复核轻7：本函数无 supply_id 参数，
+        每轮 attempt 已写入）；helper 写 ACCESS body_error/final_error、warning，
+        并调用 cd.cooldown。未配 cooldown 时 _record_unconfigured 只记不冷却
+        （对齐 HTTPError 语义）。不补 error 事件、不改已透传字节、不重试。
+        直接构造的测试 handler 可能无 server/config_store，保持 getattr 容忍。
+
+        helper 以 (attempts, supply) 做 attempt 级幂等，而非检查非空 body_error：
+        前一 attempt 可能保留 body_error，旧请求级护栏会阻断后续供给的冷却。
         """
-        if observer is None or not hasattr(self, "_acc"):
+        if observer is None or getattr(self, "_acc", None) is None:
             return
-        acc = self._acc
-        if acc.get("body_error"):
-            return   # 幂等护栏（修订中2）：判定单点挂 finally，护栏防任何重复进入
-        _server = getattr(self, "server", None)
-        cs = getattr(_server, "config_store", None)
-        _getter = getattr(cs, "get_body_error_rules", None)
-        rules = _getter() if callable(_getter) else []
+        server = getattr(self, "server", None)
+        cs = getattr(server, "config_store", None)
+        getter = getattr(cs, "get_body_error_rules", None)
+        rules = getter() if callable(getter) else []
         if not rules:
             return
         text, text_len, saw = observer.body_text_state()
         code = match_body_error(text, rules, saw_tool_or_thinking=saw,
                                 text_len=text_len)
-        if code is None:
+        self._apply_body_error_cooldown(code)
+
+    def _apply_body_error_cooldown(self, code) -> None:
+        """按 (attempts, supply) 幂等收口，避免历史 body_error 阻断新供给。"""
+        acc = getattr(self, "_acc", None)
+        if code is None or acc is None:
             return
         supply_id = acc.get("supply", "")
+        attempt_key = (acc.get("attempts"), supply_id)
+        if acc.get("_body_error_cooldown_attempt") == attempt_key:
+            return
+        acc["_body_error_cooldown_attempt"] = attempt_key
         acc["body_error"] = code
         acc["final_error"] = f"body_error {code}"
+        server = getattr(self, "server", None)
+        cs = getattr(server, "config_store", None)
         secs = resolve_cooldown_seconds(code, cs)
         if secs is None:
             log.warning("unconfigured body error: supply=%s code=%s "
@@ -3918,7 +3959,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             return
         log.warning("body_error cooldown: supply=%s code=%s secs=%s",
                     supply_id, code, secs)
-        cd = getattr(_server, "cooldown_store", None)
+        cd = getattr(server, "cooldown_store", None)
         if cd is not None:
             cd.cooldown(supply_id, secs, code)
 
@@ -4126,7 +4167,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
         finally:
-            upstream_resp.close()
+            try:
+                upstream_resp.close()
+            except Exception as exc:
+                # 关闭失败不影响已写出的响应，避免覆盖正文错误的收口证据。
+                log.warning("upstream close failed: %s", exc)
+            finally:
+                self._maybe_body_error_cooldown(adapter)
 
     def _write_translated_stream_from_responses(self, upstream_resp, adapter) -> None:
         """新组合流式：上游 Responses SSE → Anthropic SSE。
@@ -4190,7 +4237,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
         finally:
-            upstream_resp.close()
+            try:
+                upstream_resp.close()
+            except Exception as exc:
+                # 关闭失败不影响已写出的响应，避免覆盖正文错误的收口证据。
+                log.warning("upstream close failed: %s", exc)
+            finally:
+                self._maybe_body_error_cooldown(adapter)
 
 
     # ------------------------------------------------------------------
