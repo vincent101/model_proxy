@@ -734,6 +734,28 @@ class TestStreamingBodyError(unittest.TestCase):
         self.assertEqual(cd.calls, [("s1", 3600, "body_rate_limited")])
         self.assertEqual(h._acc["body_error"], "body_rate_limited")
 
+    def test_prior_http_error_does_not_block_passthrough_stream_cooldown(self):
+        # 有意改变旧语义：上一 attempt 残留的 body_error 不再阻断下一供给的流式冷却。
+        ns, cd = _make_server([_supply('s1', 'http://up1/v1/messages'),
+                               _supply('s2', 'http://up2/v1/messages')], ['s1', 's2'])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        first = urllib.error.HTTPError('http://up1/v1/messages', 400, 'bad', {},
+                                       io.BytesIO(_ERR_RATE.encode()))
+        second = _FakeResp(_anth_sse_text(_ERR_RATE))
+        with patch('core.server.urllib.request.urlopen', side_effect=[first, second]) as urlopen:
+            with self.assertLogs('model_proxy.access', level='INFO') as access:
+                h._forward_logged('POST')
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(cd.calls, [('s1', 3600, 'body_rate_limited'),
+                                    ('s2', 3600, 'body_rate_limited')])
+        self.assertEqual((h._acc['supply'], h._acc['attempts'], h._acc['failover']), ('s2', 2, 1))
+        self.assertEqual(h._acc['attempt_errors'], [('s1', 'body_rate_limited')])
+        self.assertEqual(h._acc['body_error'], 'body_rate_limited')
+        self.assertEqual(h._acc['final_error'], 'body_error body_rate_limited')
+        self.assertIn('body_error=body_rate_limited', access.records[0].getMessage())
+        self.assertIn('final_error=body_error_body_rate_limited', access.records[0].getMessage())
+        self.assertTrue(second.closed)
+
     def test_cooldown_drives_next_request_avoidance(self):
         """流式命中的冷却驱动下一请求自动换 supply（自愈路径，§2.4 第 4 条）。"""
         ns, cd = _make_server([_supply("s1", "http://up1/v1/messages"),
@@ -807,6 +829,516 @@ class TestBodyErrorConfigValidation(unittest.TestCase):
             self._store(cfg)
         self.assertIn("invalid", "\n".join(r.getMessage() for r in cap.records))
 
+
+# Conversion-body-error regression fixtures, captured on d414ccafaf6f before the fix.
+import hashlib
+import threading
+from contextlib import ExitStack
+from core import translate as pt
+from core.server import _extract_body_error_text, _match_body_error_from_response
+
+_CONV_ERR = '额度已使用完毕'
+_CONV_RULES = [{'pattern': _CONV_ERR, 'errorcode': 'run_out_limit'}]
+_CONV_COOLDOWNS = [{'errorcode': ['run_out_limit'], 'cooldown_seconds': 21600}]
+_CONV_GOLDEN = {
+    ('r2a', 'normal'): 'd87e647a0ec7eba8dc52a616259caedf89bfeb5f3ee6bc6d308ac0698e864d2d',
+    ('r2a', 'error'): 'b60ef8e4e63a5fcc356e82076929bbaf98054a0f56d18b422ba4f1ab5ea1e07f',
+    ('r2a', 'thinking'): '19f1997640d54646c0c23df2aab2113894ec91e823c796df313787681e4fd14c',
+    ('r2a', 'partial'): 'bfb7860e5881514f7141c9f8932ca67ceb96652ff5ecbfc019c419e1d1c42e09',
+    ('a2r', 'normal'): '4ce790c71c10028bf58e4e9ca746bd163ebf6cb97bdd79db436a5b509e6380db',
+    ('a2r', 'error'): '4074d700c578f5aca9f51b6a1581883fa2835f5038a1eddd0d8e164938460a51',
+    ('a2r', 'thinking'): 'a585635980328b2e985af7a8ba71cc032e90d31d57597591f9ca75bd9d74bc86',
+    ('a2r', 'partial'): '5e1e4f0b605429217f12589b0101ab4779c4e83dd31181de65580cdf994c4b8c',
+}
+
+
+def _conv_responses_sse(text, *, thinking=False, partial=False):
+    events = [('response.created', {'type': 'response.created'}),
+              ('response.output_item.added', {'type': 'response.output_item.added',
+               'item': {'type': 'message', 'id': 'm1'}, 'output_index': 0}),
+              ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': text})]
+    if thinking:
+        events.append(('response.output_item.added', {'type': 'response.output_item.added',
+                       'item': {'type': 'reasoning', 'id': 'r1'}, 'output_index': 1}))
+    if not partial:
+        events.append(('response.completed', {'type': 'response.completed',
+                       'response': {'status': 'completed', 'usage': {'input_tokens': 1, 'output_tokens': 5}}}))
+    return ''.join(_sse_event(*e) for e in events).encode()
+
+
+def _conv_anthropic_sse(text, *, thinking=False, partial=False):
+    events = [('message_start', {'type': 'message_start', 'message': {'usage': {'input_tokens': 1}}}),
+              ('content_block_start', {'type': 'content_block_start', 'index': 0,
+               'content_block': {'type': 'text', 'text': ''}}),
+              ('content_block_delta', {'type': 'content_block_delta', 'index': 0,
+               'delta': {'type': 'text_delta', 'text': text}}),
+              ('content_block_stop', {'type': 'content_block_stop', 'index': 0})]
+    if thinking:
+        events.extend([('content_block_start', {'type': 'content_block_start', 'index': 1,
+                       'content_block': {'type': 'thinking', 'thinking': ''}}),
+                       ('content_block_stop', {'type': 'content_block_stop', 'index': 1})])
+    if not partial:
+        events.extend([('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'},
+                        'usage': {'output_tokens': 5}}), ('message_stop', {'type': 'message_stop'})])
+    return ''.join(_sse_event(*e) for e in events).encode()
+
+
+def _conv_payload(direction, text=_CONV_ERR, **kwargs):
+    return (_conv_anthropic_sse if direction == 'r2a' else _conv_responses_sse)(text, **kwargs)
+
+
+def _conv_upstream_json(direction, text=_CONV_ERR):
+    if direction == 'r2a':
+        return _anth_body_error(text)
+    return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+        {'type': 'output_text', 'text': text}]}], 'usage': {'input_tokens': 1, 'output_tokens': 5}}
+
+
+def _conv_setup(direction, *, stream=True, rules=_CONV_RULES, cooldowns=_CONV_COOLDOWNS, failover='on'):
+    if direction == 'a2r':
+        supplies = [dict(_supply(sid, 'http://up/v1/responses'), protocol='responses') for sid in ('s1', 's2')]
+        body = _anth_client_body(stream=stream)
+        path = '/v1/messages'
+    else:
+        supplies = [_supply(sid) for sid in ('s1', 's2')]
+        body = {'model': 'claude-opus', 'input': 'hi', 'stream': stream}
+        path = '/v1/responses'
+    ns, cd = _make_server(supplies, ['s1', 's2'], body_rules=rules,
+                          cooldown_rules=cooldowns, failover=failover)
+    return ns, cd, _make_handler(ns, body, path), body, path
+
+
+def _conv_direct(direction, resp, *, rules=_CONV_RULES, cooldowns=_CONV_COOLDOWNS, wfile=None):
+    ns, cd, h, _, _ = _conv_setup(direction, rules=rules, cooldowns=cooldowns)
+    h._acc.update(supply='s1', attempts=1)
+    if wfile is not None:
+        h.wfile = wfile
+    adapter = (pt.AnthropicToResponsesStreamAdapter('m1') if direction == 'r2a'
+               else pt.ResponsesToAnthropicStreamAdapter({}, 'm1'))
+    writer = h._write_responses_stream if direction == 'r2a' else h._write_translated_stream_from_responses
+    return h, cd, adapter, writer
+
+
+def _conv_golden(direction, case, enabled):
+    text = '正常文本' if case == 'normal' else _CONV_ERR
+    payload = _conv_payload(direction, text, thinking=case == 'thinking', partial=case == 'partial')
+    with ExitStack() as stack:
+        for fn in ('gen_response_id', 'gen_conversation_id', 'gen_message_id', 'gen_reasoning_id',
+                   'gen_item_id', 'gen_call_id', 'gen_toolu_id', 'gen_msg_id'):
+            stack.enter_context(patch.object(pt, fn, return_value=fn))
+        stack.enter_context(patch.object(pt.time, 'time', return_value=1700000000))
+        h, cd, adapter, writer = _conv_direct(direction, _ChunkedResp([payload]),
+                                              rules=_CONV_RULES if enabled else [])
+        writer(_ChunkedResp([payload]), adapter)
+    return h.wfile.getvalue(), h, cd
+
+
+class TestConversionBodyError(unittest.TestCase):
+    def test_stream_full_forward_cooldown_once_and_next_request_avoids_supply(self):
+        for direction in ('a2r', 'r2a'):
+            with self.subTest(direction=direction):
+                ns, cd, h, body, path = _conv_setup(direction)
+                upstream = _ChunkedResp([_conv_payload(direction)])
+                m = _run(h, [upstream])
+                self.assertTrue(upstream.closed)
+                self.assertEqual(m.call_count, 1)
+                self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+                self.assertEqual(h._acc['body_error'], 'run_out_limit')
+                self.assertEqual(h._acc['final_error'], 'body_error run_out_limit')
+                self.assertEqual((h._acc['status'], h._acc['failover'], h._acc['attempt_errors']), (200, 0, []))
+                self.assertEqual((h._acc['usage_in'], h._acc['usage_out'], h._acc['stop_reason']), (1, 5, 'end_turn'))
+                self.assertEqual((h._acc['stream_integrity'], h._acc['terminal_status'], h._acc['terminal_reason']),
+                                 ('valid', 'completed', 'end_turn'))
+                h2 = _make_handler(ns, body, path)
+                m2 = _run(h2, [_ChunkedResp([_conv_payload(direction, '正常文本')])])
+                self.assertEqual(m2.call_count, 1)
+                self.assertEqual(h2._acc['supply'], 's2')
+                self.assertEqual(len(cd.calls), 1)
+
+    def test_stream_chunked_bytes_rules_on_off_and_baseline_golden(self):
+        for direction in ('r2a', 'a2r'):
+            for case in ('normal', 'error', 'thinking', 'partial'):
+                with self.subTest(direction=direction, case=case):
+                    base, h0, _ = _conv_golden(direction, case, False)
+                    actual, h1, cd = _conv_golden(direction, case, True)
+                    self.assertEqual(actual, base)  # SSE plus HTTP chunk framing, not merely decoded events
+                    self.assertEqual(hashlib.sha256(actual).hexdigest(), _CONV_GOLDEN[direction, case])
+                    self.assertTrue(actual.endswith(b'0\r\n\r\n'))
+                    for key in ('status', 'stream_integrity', 'terminal_status', 'terminal_reason'):
+                        self.assertEqual(h0._acc.get(key), h1._acc.get(key))
+                    self.assertEqual(bool(cd.calls), case in ('error', 'partial'))
+
+    def test_boundaries_structures_rules_and_failover_off(self):
+        for direction in ('a2r', 'r2a'):
+            for suffix, extra, rules, expected in [('', False, _CONV_RULES, True),
+                                                   ('x' * 193, False, _CONV_RULES, True),
+                                                   ('x' * 194, False, _CONV_RULES, False),
+                                                   ('x' * 194, False, [dict(_CONV_RULES[0], max_text_len=201)], True),
+                                                   ('', True, _CONV_RULES, False),
+                                                   ('', False, [], False)]:
+                with self.subTest(direction=direction, suffix=len(suffix), thinking=extra, rules=rules):
+                    ns, cd, h, _, _ = _conv_setup(direction, rules=rules, failover='off')
+                    _run(h, [_ChunkedResp([_conv_payload(direction, _CONV_ERR + suffix, thinking=extra)])])
+                    self.assertEqual(bool(cd.calls), expected)
+                    self.assertEqual(h._acc['failover'], 0)
+
+    def test_stream_pattern_split_over_multiple_deltas(self):
+        for direction in ('a2r', 'r2a'):
+            data = _conv_payload(direction)
+            if direction == 'a2r':
+                full = _sse_event('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': _CONV_ERR})
+                first = _sse_event('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': _CONV_ERR[:3]})
+                second = _sse_event('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': _CONV_ERR[3:]})
+            else:
+                def event(text):
+                    return _sse_event('content_block_delta', {'type': 'content_block_delta', 'index': 0,
+                                      'delta': {'type': 'text_delta', 'text': text}})
+                full, first, second = event(_CONV_ERR), event(_CONV_ERR[:3]), event(_CONV_ERR[3:])
+            self.assertIn(full.encode(), data)
+            data = data.replace(full.encode(), (first + second).encode())
+            _, cd, h, _, _ = _conv_setup(direction)
+            _run(h, [_ChunkedResp([data])])
+            self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+
+    def test_partial_read_error_conversion_exception_disconnect_and_close(self):
+        class ReadError(_ChunkedResp):
+            def read(self, n=-1):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                raise OSError('upstream read failure')
+        class CloseError(_ChunkedResp):
+            def close(self):
+                super().close()
+                raise OSError('close failure')
+        class Disconnect(io.BytesIO):
+            def write(self, b):
+                if _CONV_ERR.encode() in b:
+                    raise BrokenPipeError('client disconnected after evidence')
+                return super().write(b)
+        for direction in ('a2r', 'r2a'):
+            for case in ('eof', 'read', 'conversion', 'disconnect', 'close'):
+                with self.subTest(direction=direction, case=case):
+                    partial = _conv_payload(direction, partial=True)
+                    if case == 'conversion':
+                        bad = _sse_event('unknown.event', {'type': 'unknown.event'}).encode()
+                        partial += bad
+                    resp = (ReadError([partial]) if case == 'read' else
+                            CloseError([partial]) if case == 'close' else _ChunkedResp([partial]))
+                    h, cd, adapter, writer = _conv_direct(direction, resp,
+                                                         wfile=Disconnect() if case == 'disconnect' else None)
+                    if case == 'conversion':
+                        original_feed = adapter.feed
+                        def fail_after_text(event_type, data):
+                            if adapter.body_text_state()[1]:
+                                raise RuntimeError('injected conversion error')
+                            return original_feed(event_type, data)
+                        adapter.feed = fail_after_text
+                    if case == 'close':
+                        with self.assertLogs('core.server', level='WARNING') as logs:
+                            writer(resp, adapter)
+                        self.assertTrue(any('upstream close failed: close failure' in r.getMessage()
+                                            for r in logs.records))
+                    else:
+                        writer(resp, adapter)
+                    self.assertTrue(resp.closed)
+                    self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+                    self.assertEqual(h._acc['final_error'], 'body_error run_out_limit')
+                    if case == 'disconnect':
+                        self.assertEqual(h._acc['stream_integrity'], 'client_disconnect')
+                    elif case in ('eof', 'read', 'conversion'):
+                        self.assertNotEqual(h._acc.get('terminal_status'), 'completed')
+                        if case == 'conversion':
+                            self.assertEqual(h._acc['terminal_reason'], 'internal_translation_error')
+
+    def test_forward_logged_close_failure_preserves_access_and_cooldown(self):
+        class CloseError(_ChunkedResp):
+            def close(self):
+                super().close()
+                raise OSError('close failure')
+
+        for direction in ('a2r', 'r2a'):
+            with self.subTest(direction=direction):
+                _, cd, handler, _, _ = _conv_setup(direction)
+                upstream = CloseError([_conv_payload(direction)])
+                with patch('core.server.urllib.request.urlopen', return_value=upstream) as urlopen:
+                    with self.assertLogs('core.server', level='WARNING') as warnings:
+                        with self.assertLogs('model_proxy.access', level='INFO') as access:
+                            handler._forward_logged('POST')
+                self.assertTrue(upstream.closed)
+                self.assertEqual(urlopen.call_count, 1)
+                self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+                self.assertEqual(handler._acc['body_error'], 'run_out_limit')
+                self.assertEqual(handler._acc['final_error'], 'body_error run_out_limit')
+                self.assertEqual((handler._acc['stream_integrity'], handler._acc['terminal_status'],
+                                  handler._acc['terminal_reason']), ('valid', 'completed', 'end_turn'))
+                self.assertTrue(any('upstream close failed: close failure' in r.getMessage()
+                                    for r in warnings.records))
+                self.assertEqual(len(access.records), 1)
+                self.assertIn('body_error=run_out_limit', access.records[0].getMessage())
+                self.assertIn('final_error=body_error_run_out_limit', access.records[0].getMessage())
+                self.assertNotIn('internal_escape', access.records[0].getMessage())
+
+    def test_unread_tail_boundary_both_incomplete_pattern_and_unseen_structure(self):
+        class ReadError(_ChunkedResp):
+            def read(self, n=-1):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                raise OSError('remaining stream unavailable')
+        for direction in ('a2r', 'r2a'):
+            for text, expect_hit in ((_CONV_ERR[:3], False), (_CONV_ERR, True)):
+                with self.subTest(direction=direction, text=text):
+                    # Error prefix may be incomplete; or a later unseen thinking block may exist.
+                    resp = ReadError([_conv_payload(direction, text, partial=True)])
+                    h, cd, adapter, writer = _conv_direct(direction, resp)
+                    writer(resp, adapter)
+                    self.assertEqual(bool(cd.calls), expect_hit)
+
+    def test_first_event_written_before_upstream_tail_is_released(self):
+        class SignalWriter(io.BytesIO):
+            def __init__(self, written):
+                super().__init__()
+                self.written = written
+            def write(self, data):
+                n = super().write(data)
+                if b'data: ' in data:
+                    self.written.set()
+                return n
+        class GatedResp(_ChunkedResp):
+            def __init__(self, first, tail, written):
+                super().__init__([first, tail])
+                self.written = written
+                self.checked = False
+            def read(self, n=-1):
+                if len(self._chunks) == 1 and not self.checked:
+                    self.checked = True
+                    if not self.written.wait(2):
+                        raise AssertionError('first event was buffered until tail')
+                return super().read(n)
+        for direction in ('a2r', 'r2a'):
+            payload = _conv_payload(direction)
+            first, tail = payload.split(b'\n\n', 1)
+            written = threading.Event()
+            resp = GatedResp(first + b'\n\n', tail, written)
+            h, cd, adapter, writer = _conv_direct(direction, resp, wfile=SignalWriter(written))
+            writer(resp, adapter)
+            self.assertTrue(resp.checked)
+            self.assertTrue(written.is_set())
+            self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+
+    def test_same_attempt_idempotent_previous_attempt_does_not_block(self):
+        ns, cd, h, _, _ = _conv_setup('a2r')
+        observer = SimpleNamespace(body_text_state=lambda: (_CONV_ERR, 7, False))
+        h._acc.update(supply='s1', attempts=1, body_error='previous_error')
+        h._maybe_body_error_cooldown(observer)
+        h._maybe_body_error_cooldown(observer)
+        self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+        h._acc.update(supply='s2', attempts=2)
+        h._maybe_body_error_cooldown(observer)
+        h._maybe_body_error_cooldown(observer)
+        self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit'), ('s2', 21600, 'run_out_limit')])
+        self.assertEqual(h._acc['_body_error_cooldown_attempt'], (2, 's2'))
+
+    def test_unconfigured_code_records_once_without_cooldown(self):
+        _, cd, h, _, _ = _conv_setup('a2r', cooldowns=[])
+        h._acc.update(supply='s1', attempts=1)
+        observer = SimpleNamespace(body_text_state=lambda: (_CONV_ERR, 7, False))
+        with patch('core.server._record_unconfigured') as record:
+            h._maybe_body_error_cooldown(observer)
+            h._maybe_body_error_cooldown(observer)
+        record.assert_called_once_with('run_out_limit')
+        self.assertEqual(cd.calls, [])
+        self.assertEqual(h._acc['body_error'], 'run_out_limit')
+
+    def test_stream_function_call_blocks_match(self):
+        for direction in ('a2r', 'r2a'):
+            data = _conv_payload(direction)
+            if direction == 'a2r':
+                marker = _sse_event('response.completed', {'type': 'response.completed',
+                    'response': {'status': 'completed', 'usage': {'input_tokens': 1, 'output_tokens': 5}}})
+                tool = _sse_event('response.output_item.added', {'type': 'response.output_item.added',
+                    'output_index': 1, 'item': {'type': 'function_call', 'id': 'tool',
+                                               'call_id': 'call', 'name': 'fn', 'arguments': ''}})
+            else:
+                marker = _sse_event('message_delta', {'type': 'message_delta',
+                    'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 5}})
+                tool = (_sse_event('content_block_start', {'type': 'content_block_start', 'index': 1,
+                        'content_block': {'type': 'tool_use', 'id': 'tool', 'name': 'fn', 'input': {}}}) +
+                        _sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 1}))
+            self.assertIn(marker.encode(), data)
+            data = data.replace(marker.encode(), (tool + marker).encode())
+            _, cd, h, _, _ = _conv_setup(direction)
+            _run(h, [_ChunkedResp([data])])
+            self.assertEqual(cd.calls, [])
+            self.assertEqual(h._acc['body_error'], '')
+
+    def test_observer_contract_no_rules_and_missing_observer(self):
+        _, _, h, _, _ = _conv_setup('a2r', rules=[])
+        h._maybe_body_error_cooldown(object())  # no rules: no observation needed
+        h._maybe_body_error_cooldown(None)
+        h.server.config_store._body_rules = _CONV_RULES
+        with self.assertRaises(AttributeError):
+            h._maybe_body_error_cooldown(object())
+        del h._acc
+        h._apply_body_error_cooldown('run_out_limit')
+        h._maybe_body_error_cooldown(object())
+
+    def test_capture_precedes_creation_failure_in_both_directions(self):
+        for direction in ('a2r', 'r2a'):
+            if direction == 'a2r':
+                event = _sse_event('response.output_text.delta',
+                                   {'type': 'response.output_text.delta', 'delta': _CONV_ERR})
+                failing_method = '_ensure_message_start'
+            else:
+                event = _sse_event('content_block_delta', {'type': 'content_block_delta',
+                    'delta': {'type': 'text_delta', 'text': _CONV_ERR}})
+                failing_method = '_ensure_created'
+            resp = _ChunkedResp([event.encode()])
+            h, cd, adapter, writer = _conv_direct(direction, resp)
+            with patch.object(adapter, failing_method, side_effect=RuntimeError('construction failed')):
+                writer(resp, adapter)
+            self.assertEqual(adapter.body_text_state(), (_CONV_ERR, 7, False))
+            self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+            self.assertEqual(h._acc['terminal_reason'], 'internal_translation_error')
+
+    def test_nonstream_rules_do_not_change_bytes_or_terminal_observations(self):
+        for direction in ('a2r', 'r2a'):
+            results = []
+            for rules in ([], _CONV_RULES):
+                with ExitStack() as stack:
+                    for fn in ('gen_response_id', 'gen_conversation_id', 'gen_message_id',
+                               'gen_reasoning_id', 'gen_item_id', 'gen_call_id', 'gen_toolu_id', 'gen_msg_id'):
+                        stack.enter_context(patch.object(pt, fn, return_value=fn))
+                    stack.enter_context(patch.object(pt.time, 'time', return_value=1700000000))
+                    _, cd, h, _, _ = _conv_setup(direction, stream=False, rules=rules)
+                    _run(h, [_FakeResp(_conv_upstream_json(direction))])
+                results.append((h, cd))
+            (h0, cd0), (h1, cd1) = results
+            self.assertEqual(h0._responses, h1._responses)
+            for key in ('status', 'usage_in', 'usage_out', 'stop_reason',
+                        'terminal_status', 'terminal_reason', 'stream_integrity'):
+                self.assertEqual(h0._acc.get(key), h1._acc.get(key))
+            self.assertEqual(cd0.calls, [])
+            self.assertEqual(cd1.calls, [('s1', 21600, 'run_out_limit')])
+
+    def test_nonstream_full_forward_and_ensure_ascii(self):
+        for direction in ('a2r', 'r2a'):
+            with self.subTest(direction=direction):
+                _, cd, h, _, _ = _conv_setup(direction, stream=False)
+                body = _conv_upstream_json(direction)
+                upstream = _FakeResp(json.dumps(body, ensure_ascii=True).encode())
+                m = _run(h, [upstream])
+                self.assertTrue(upstream.closed)
+                self.assertEqual(m.call_count, 1)
+                self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+                self.assertEqual(h._acc['body_error'], 'run_out_limit')
+                self.assertEqual(h._acc['final_error'], 'body_error run_out_limit')
+                self.assertEqual((h._acc['status'], h._acc['failover'], h._acc['attempt_errors']), (200, 0, []))
+
+    def test_nonstream_conversion_failure_still_cools_and_preserves_error_response(self):
+        for direction, fn in (('a2r', 'responses_to_anthropic_response'),
+                              ('r2a', 'anthropic_to_responses_response')):
+            with self.subTest(direction=direction):
+                _, cd, h, _, _ = _conv_setup(direction, stream=False)
+                with patch.object(pt, fn, side_effect=ValueError('bad conversion')):
+                    m = _run(h, [_FakeResp(_conv_upstream_json(direction))])
+                self.assertEqual(m.call_count, 1)
+                self.assertEqual(h._responses[-1][0], 500)
+                self.assertIn(b'proxy translate failed', h._responses[-1][1])
+                self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+                self.assertEqual(h._acc['final_error'], 'body_error run_out_limit')
+
+    def test_nonstream_budget_incomplete_error_is_not_retried(self):
+        for direction in ('a2r', 'r2a'):
+            _, cd, h, _, _ = _conv_setup(direction, stream=False)
+            response = _conv_upstream_json(direction)
+            if direction == 'a2r':
+                response.update(status='incomplete', incomplete_details={'reason': 'max_output_tokens'})
+            else:
+                response['stop_reason'] = 'max_tokens'
+            m = _run(h, [_FakeResp(response)])
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit')])
+
+
+class TestConversionBodyErrorExtraction(unittest.TestCase):
+    def test_explicit_responses_text_parts_and_wrapper_length(self):
+        data = {'metadata': 'x' * 1000, 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': '额度'},
+                                            {'type': 'text', 'text': '已使用完毕'}]},
+            {'type': 'message', 'content': [{'type': 'not_text', 'text': 'ignored'}]}]}
+        raw = json.dumps(data, ensure_ascii=True).encode()
+        self.assertGreater(len(raw), 200)
+        self.assertEqual(_extract_body_error_text(raw, upstream_protocol='responses'), (_CONV_ERR, False))
+        self.assertEqual(_match_body_error_from_response(raw, _CONV_RULES, upstream_protocol='responses'), 'run_out_limit')
+
+    def test_structures_do_not_enter_text_and_exclude_even_empty(self):
+        for kind in ('function_call', 'reasoning'):
+            raw = json.dumps({'output': [{'type': kind, 'arguments': _CONV_ERR, 'summary': _CONV_ERR},
+                                         {'type': 'message', 'content': [{'type': 'output_text', 'text': _CONV_ERR}]}]}).encode()
+            self.assertEqual(_extract_body_error_text(raw, upstream_protocol='responses'), (_CONV_ERR, True))
+            self.assertIsNone(_match_body_error_from_response(raw, _CONV_RULES, upstream_protocol='responses'))
+            no_text = json.dumps({'output': [{'type': kind}]}).encode()
+            self.assertEqual(_extract_body_error_text(no_text, upstream_protocol='responses'), (no_text.decode(), True))
+        for kind in ('tool_use', 'thinking', 'redacted_thinking'):
+            raw = json.dumps({'content': [{'type': kind}, {'type': 'text', 'text': _CONV_ERR}]}).encode()
+            self.assertEqual(_extract_body_error_text(raw, upstream_protocol='anthropic'), (_CONV_ERR, True))
+            self.assertIsNone(_match_body_error_from_response(raw, _CONV_RULES, upstream_protocol='anthropic'))
+
+    def test_default_extraction_compatibility_and_fallback(self):
+        raw = json.dumps({'content': [{'type': 'redacted_thinking'}, {'type': 'text', 'text': _CONV_ERR}]}, ensure_ascii=False).encode()
+        self.assertEqual(_extract_body_error_text(raw), (_CONV_ERR, False))
+        self.assertEqual(_match_body_error_from_response(raw, _CONV_RULES), 'run_out_limit')
+        for body in (b'not json', json.dumps({'error': {'message': 'ordinary'}}).encode(), b'{"content":[]}'):
+            self.assertEqual(_extract_body_error_text(body), (body.decode(), False))
+        self.assertIsNone(_match_body_error_from_response(raw, [], upstream_protocol='responses'))
+
+
+class TestConversionBodyErrorAcrossAttempts(unittest.TestCase):
+    def test_http_error_first_attempt_does_not_block_second_supply(self):
+        for direction in ('a2r', 'r2a'):
+            for stream in (False, True):
+                with self.subTest(direction=direction, stream=stream):
+                    _, cd, h, _, _ = _conv_setup(direction, stream=stream)
+                    first = urllib.error.HTTPError('http://up', 400, 'bad', {}, io.BytesIO(_CONV_ERR.encode()))
+                    second = (_ChunkedResp([_conv_payload(direction)]) if stream else
+                              _FakeResp(_conv_upstream_json(direction)))
+                    m = _run(h, [first, second])
+                    self.assertEqual(m.call_count, 2)
+                    self.assertEqual(cd.calls, [('s1', 21600, 'run_out_limit'), ('s2', 21600, 'run_out_limit')])
+                    self.assertEqual(h._acc['body_error'], 'run_out_limit')
+                    self.assertEqual(h._acc['final_error'], 'body_error run_out_limit')
+                    self.assertEqual(h._acc['attempt_errors'], [('s1', 'run_out_limit')])
+                    self.assertEqual(h._acc['failover'], 1)
+
+    def test_nonstream_structure_exclusions_and_multiple_parts_end_to_end(self):
+        for direction in ('a2r', 'r2a'):
+            for kind in ('none', 'tool', 'thinking'):
+                with self.subTest(direction=direction, kind=kind):
+                    data = _conv_upstream_json(direction)
+                    if direction == 'a2r':
+                        data['metadata'] = 'x' * 1000
+                        data['output'][0]['content'] = [{'type': 'output_text', 'text': '额度'},
+                                                        {'type': 'text', 'text': '已使用完毕'}]
+                        if kind != 'none':
+                            data['output'].insert(0, {'type': 'function_call' if kind == 'tool' else 'reasoning',
+                                                      'id': 'x', 'call_id': 'c', 'name': 'f', 'arguments': '{}'})
+                    else:
+                        data['content'] = [{'type': 'text', 'text': '额度'}, {'type': 'text', 'text': '已使用完毕'}]
+                        if kind != 'none':
+                            data['content'].insert(0, {'type': 'tool_use', 'id': 't', 'name': 'f', 'input': {}}
+                                                   if kind == 'tool' else {'type': 'redacted_thinking', 'data': 'opaque'})
+                    _, cd, h, _, _ = _conv_setup(direction, stream=False)
+                    _run(h, [_FakeResp(data)])
+                    self.assertEqual(bool(cd.calls), kind == 'none')
+
+    def test_no_rules_and_failover_off_nonstream(self):
+        for direction in ('a2r', 'r2a'):
+            for rules, expected in (([], False), (_CONV_RULES, True)):
+                _, cd, h, _, _ = _conv_setup(direction, stream=False, rules=rules, failover='off')
+                m = _run(h, [_FakeResp(_conv_upstream_json(direction))])
+                self.assertEqual(m.call_count, 1)
+                self.assertEqual(bool(cd.calls), expected)
+                self.assertEqual(h._acc['failover'], 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
