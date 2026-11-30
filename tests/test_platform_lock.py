@@ -18,6 +18,16 @@ from core.runtime_paths import PATH_KEYS
 
 class PosixLockTests(unittest.TestCase):
     def setUp(self):
+        previous_freeze = lock_module._posix_release_unknown
+        previous_unknown_fds = lock_module._release_unknown_fds.copy()
+        self.addCleanup(setattr, lock_module, "_posix_release_unknown", previous_freeze)
+        self.addCleanup(lock_module._release_unknown_fds.update, previous_unknown_fds)
+        self.addCleanup(lock_module._release_unknown_fds.clear)
+        # Descriptors that a mocked close intentionally left open. Closed once,
+        # idempotently, at test teardown: calling doCleanups() inside a subtest
+        # loop would also destroy the shared temp directory.
+        self.owned_fds = []
+        self.addCleanup(self._close_owned_fds)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         # macOS 上 /var 是 /private/var 的符号链接：生产不变量要求父链无链接，
@@ -34,6 +44,14 @@ class PosixLockTests(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         self.paths = {key: self.runtime / key for key in PATH_KEYS}
         self.check_fake_acl = lambda path, kind: True
+
+    def _close_owned_fds(self):
+        for fd in self.owned_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.owned_fds.clear()
 
     def snapshot(self):
         return inspect_runtime_identities(self.root, self.paths)
@@ -126,6 +144,266 @@ except LockError as exc:
         self.assertEqual(anchor_path.read_bytes(), b"")
         with acquire_lock(self.snapshot(), "anchor.lock", access_verifier=self.check_fake_acl):
             pass
+
+    def test_preflight_evidence_is_internal_and_created_is_per_attempt(self):
+        totals = self.paths["totals"]
+        totals.write_text("before", encoding="utf-8")
+        original_fresh = lock_module._fresh
+        calls = 0
+
+        def replace_before_post(snapshot):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                replacement = totals.with_name("replacement")
+                replacement.write_text("after", encoding="utf-8")
+                os.replace(replacement, totals)
+            return original_fresh(snapshot)
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                target = self.state / "anchor.lock"
+                if existing:
+                    self.assertTrue(target.exists())
+                calls = 0
+                before = self.snapshot()
+                with patch.object(lock_module, "_fresh", side_effect=replace_before_post):
+                    with self.assertRaises(LockError) as caught:
+                        acquire_lock(before, "anchor.lock", create=True,
+                                     access_verifier=self.check_fake_acl)
+                exc = caught.exception
+                self.assertEqual(exc.code, "preflight_changed")
+                self.assertEqual(exc.created, not existing)
+                self.assertEqual(exc.observed_snapshot, self.snapshot())
+                self.assertEqual(str(exc), "preflight_changed")
+                if not existing:
+                    self.assertEqual(exc.opened_identity.st_ino, target.stat().st_ino)
+                else:
+                    self.assertIsNone(exc.opened_identity)
+                self.assertFalse(lock_module._pending_fds)
+
+    def test_cleanup_failure_overrides_original_error_and_preserves_created(self):
+        original_unlock = lock_module._lock_fd
+        original_close = os.close
+        for existing in (False, True):
+            for failure in ("unlock", "close"):
+                with self.subTest(existing=existing, failure=failure):
+                    lock_module._posix_release_unknown = False
+                    lock_module._release_unknown_fds.clear()
+                    target = self.state / "control.lock"
+                    if target.exists():
+                        target.unlink()
+                    if existing:
+                        target.touch(mode=0o600)
+                    snapshot = self.snapshot()
+                    calls = 0
+                    tracked_fd = None
+
+                    def fresh(_snapshot):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 2:
+                            raise LockError("preflight_failed")
+                        return snapshot
+
+                    def lock_fd(fd, *, unlock=False):
+                        nonlocal tracked_fd
+                        tracked_fd = fd
+                        original_unlock(fd, unlock=unlock)
+                        if unlock and failure == "unlock":
+                            raise OSError("synthetic unlock failure")
+
+                    def close(fd):
+                        original_close(fd)
+                        if fd == tracked_fd and failure == "close":
+                            raise OSError("synthetic close failure")
+
+                    with patch.object(lock_module, "_fresh", side_effect=fresh), \
+                            patch.object(lock_module, "_lock_fd", side_effect=lock_fd), \
+                            patch.object(lock_module.os, "close", side_effect=close):
+                        with self.assertRaises(LockError) as caught:
+                            acquire_lock(snapshot, "control.lock", create=True,
+                                         access_verifier=self.check_fake_acl)
+                    self.assertEqual(caught.exception.code, "lock_release_unknown")
+                    self.assertEqual(caught.exception.created, not existing)
+                    self.assertTrue(caught.exception.release_unknown)
+                    self.assertTrue(lock_module._posix_release_unknown)
+                    self.assertFalse(lock_module._pending_fds)
+                    self.assertEqual(tracked_fd in lock_module._release_unknown_fds,
+                                     failure == "close")
+                    with self.assertRaises(OSError):
+                        os.fstat(tracked_fd)
+
+    def _fail_cleanup_with_open_fd(self, *, original_exc, unlock_fails=False,
+                                   role="control.lock", anchor=None, close_exc=None):
+        snapshot = anchor.snapshot if anchor else self.snapshot()
+        original_lock_fd = lock_module._lock_fd
+        original_close = os.close
+        calls = 0
+        tracked = []
+        close_calls = []
+
+        def fresh(_snapshot):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise original_exc
+            return snapshot
+
+        def lock_fd(fd, *, unlock=False):
+            if unlock and unlock_fails:
+                raise OSError("synthetic unlock failure")
+            if not unlock:
+                tracked.append(fd)
+                # This test's close mock guarantees this exact descriptor stays
+                # open; teardown closes it once via _close_owned_fds.
+                self.owned_fds.append(fd)
+            return original_lock_fd(fd, unlock=unlock)
+
+        def close(fd):
+            if tracked and fd == tracked[0]:
+                close_calls.append(fd)
+                if close_exc is not None:
+                    raise close_exc
+                raise OSError("synthetic close failure before close")
+            return original_close(fd)
+
+        expected = (close_exc if close_exc is not None and not isinstance(close_exc, Exception)
+                    else original_exc if not isinstance(original_exc, Exception) else LockError)
+        expected_type = expected if isinstance(expected, type) else type(expected)
+        with patch.object(lock_module, "_fresh", side_effect=fresh), \
+                patch.object(lock_module, "_lock_fd", side_effect=lock_fd), \
+                patch.object(lock_module.os, "close", side_effect=close):
+            with self.assertRaises(expected_type) as caught:
+                acquire_lock(snapshot, role, create=True,
+                             access_verifier=self.check_fake_acl, anchor=anchor)
+        self.assertEqual(len(tracked), 1)
+        fd = tracked[0]
+        self.assertEqual(close_calls, [fd])
+        self.assertEqual(calls, 2)
+        self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+        self.assertIn(fd, lock_module._release_unknown_fds)
+        self.assertNotIn(fd, lock_module._pending_fds)
+        self.assertTrue(all(held._fd != fd for held in lock_module._held_locks))
+        self.assertTrue(lock_module._posix_release_unknown)
+        with patch.object(lock_module, "_fresh") as fresh_again, \
+                patch.object(lock_module.os, "open") as open_again:
+            with self.assertRaises(LockError) as frozen:
+                acquire_lock(None, "lock", create=True, access_verifier=self.check_fake_acl)
+        self.assertEqual(frozen.exception.code, "lock_release_unknown")
+        fresh_again.assert_not_called()
+        open_again.assert_not_called()
+        return caught.exception
+
+    def test_failed_close_tracks_open_fd_and_freezes_acquisition(self):
+        for unlock_fails in (False, True):
+            with self.subTest(unlock_fails=unlock_fails):
+                lock_module._posix_release_unknown = False
+                lock_module._release_unknown_fds.clear()
+                exc = self._fail_cleanup_with_open_fd(
+                    original_exc=LockError("preflight_failed"), unlock_fails=unlock_fails)
+                self.assertEqual(exc.code, "lock_release_unknown")
+                self.assertTrue(exc.release_unknown)
+                self.assertEqual(exc.created, not unlock_fails)
+
+    def test_interrupts_survive_failed_cleanup_and_freeze_acquisition(self):
+        for interrupt_type in (KeyboardInterrupt, SystemExit, GeneratorExit):
+            with self.subTest(interrupt=interrupt_type.__name__):
+                lock_module._posix_release_unknown = False
+                lock_module._release_unknown_fds.clear()
+                original_exc = interrupt_type("interrupt sentinel")
+                caught = self._fail_cleanup_with_open_fd(original_exc=original_exc)
+                self.assertIs(caught, original_exc)
+
+    def test_cleanup_interrupt_overrides_original_after_freezing(self):
+        for interrupt_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt=interrupt_type.__name__):
+                lock_module._posix_release_unknown = False
+                lock_module._release_unknown_fds.clear()
+                close_exc = interrupt_type("cleanup interrupt sentinel")
+                try:
+                    caught = self._fail_cleanup_with_open_fd(
+                        original_exc=LockError("preflight_failed"), unlock_fails=True,
+                        close_exc=close_exc)
+                    self.assertIs(caught, close_exc)
+                finally:
+                    # Per-iteration release only: doCleanups() would also remove
+                    # the shared temp directory needed by the next subtest.
+                    self._close_owned_fds()
+                    lock_module._release_unknown_fds.clear()
+                    lock_module._posix_release_unknown = False
+
+    def test_failed_child_cleanup_keeps_parent_pinned(self):
+        for interrupt_type in (None, KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt=interrupt_type):
+                lock_module._posix_release_unknown = False
+                lock_module._release_unknown_fds.clear()
+                anchor = acquire_lock(self.snapshot(), "anchor.lock", create=True,
+                                      access_verifier=self.check_fake_acl)
+                def cleanup_anchor(held=anchor):
+                    # Test-owned child fds are closed first by addCleanup; only
+                    # then may this fixture release the deliberately pinned anchor.
+                    held._pending_children = 0
+                    held.close()
+                close_exc = (interrupt_type("cleanup interrupt sentinel")
+                             if interrupt_type else None)
+                try:
+                    exc = self._fail_cleanup_with_open_fd(
+                        original_exc=LockError("preflight_failed"), unlock_fails=True,
+                        role="lock", anchor=anchor, close_exc=close_exc)
+                    if close_exc is None:
+                        self.assertEqual(exc.code, "lock_release_unknown")
+                        self.assertTrue(exc.created)
+                    else:
+                        self.assertIs(exc, close_exc)
+                    self.assertEqual(anchor._pending_children, 1)
+                    self.assertEqual(anchor._children, 0)
+                    with self.assertRaises(LockError) as caught:
+                        anchor.close()
+                    self.assertEqual(caught.exception.code, "lock_order")
+                    self.assertFalse(anchor.closed)
+                finally:
+                    # Release this iteration only; the shared temp directory and
+                    # the setUp-registered cleanups must survive the next loop.
+                    cleanup_anchor()
+                    # Production never deletes lock files, but each iteration here
+                    # must start from "no child lock yet": the anchor snapshot is
+                    # taken before the child file appears, so a leftover would make
+                    # the next attempt fail as lock_open_failed instead of reaching
+                    # the cleanup path under test.
+                    try:
+                        Path(self.paths["lock"]).unlink()
+                    except FileNotFoundError:
+                        pass
+
+    def test_reentrant_freeze_blocks_outer_success(self):
+        """A verifier that freezes the process must not let this attempt succeed.
+
+        ``_posix_release_unknown`` is the observable post-condition of any
+        release-unknown failure (including a re-entrant acquire whose exception
+        the callback swallowed), so setting it from inside the verifier models
+        exactly what an outer attempt could otherwise miss by checking the flag
+        only at entry.
+        """
+        snapshot = self.snapshot()
+        entered = []
+
+        def freezing_verifier(path, kind):
+            if not entered:
+                entered.append(1)
+                lock_module._posix_release_unknown = True
+            return True
+
+        lock_module._posix_release_unknown = False
+        lock_module._release_unknown_fds.clear()
+        with self.assertRaises(LockError) as caught:
+            acquire_lock(snapshot, "anchor.lock", create=True,
+                         access_verifier=freezing_verifier)
+        self.assertEqual(caught.exception.code, "lock_release_unknown")
+        self.assertEqual(lock_module._pending_fds, set())
+        self.assertTrue(all(held.role != "anchor.lock" for held in lock_module._held_locks))
+        # The created lock file is never deleted by the library.
+        self.assertTrue((self.state / "anchor.lock").exists())
 
     def test_stale_preflight_rejected_before_lock_creation(self):
         snapshot = self.snapshot()

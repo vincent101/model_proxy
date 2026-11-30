@@ -30,7 +30,7 @@ from core.cli.control import (ControlError, Instance, MacControl, StartupPending
 from core import discovery, platform_process
 from core.discovery import (inspect_runtime_identities, process_executable, process_start_identity,
                             verify_record_directory, write_instance_record)
-from core.platform_lock import acquire_lock, verify_local_access
+from core.platform_lock import LockError, acquire_lock, verify_local_access
 
 
 class LocalNumericEndpointTests(unittest.TestCase):
@@ -397,6 +397,24 @@ class IsolatedMacControlTests(unittest.TestCase):
                 self.assertNotIn('fake sensitive details', self.err.getvalue())
                 self.assertEqual(self.out.getvalue(), '')
                 action.assert_called_once_with(self.auth)
+
+    def test_lock_error_codes_are_fixed_and_sensitive_evidence_is_redacted(self):
+        codes = ('preflight_changed', 'preflight_failed', 'identity_changed',
+                 'identity_unknown', 'lock_conflict', 'access_unverified', 'lock_order',
+                 'lock_missing', 'lock_open_failed', 'lock_unavailable', 'unlock_failed',
+                 'release_unknown', 'lock_release_unknown', self.token)
+        for code in codes:
+            with self.subTest(code=code):
+                self.err.seek(0)
+                self.err.truncate()
+                exc = LockError(code, observed_snapshot=self.token, opened_identity=self.token)
+                with mock.patch.object(self.auth, 'locked', side_effect=exc):
+                    self.assertEqual(self.control.restart(), 1)
+                suffix = '' if code == self.token else f' ({code})'
+                self.assertEqual(self.err.getvalue(),
+                    f'Error: restart: control failed or state unknown{suffix}.\n')
+                self.assertNotIn(self.token, self.err.getvalue())
+                self.assertFalse(self.children)
 
     def test_status_formatter_failure_is_sanitized(self):
         self.start()

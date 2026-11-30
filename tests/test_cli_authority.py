@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import replace
 import contextlib
 import fcntl
 import io
@@ -31,7 +32,7 @@ from core.cli.authority import (PartialMacInstallationAuthority, _capture, locke
                                 observe_lock_conflict, MacAuthorityLease)
 from core.cli.control import (MacControl, _valid_record, INSTALL_INITIALIZED,
                               INSTALL_UNINITIALIZED_OR_RECORD_LOST, ControlError, Instance)
-from core import discovery, platform_process
+from core import discovery, platform_process, platform_lock as lock_module
 from core.config_snapshot import ConfigSnapshotError
 from core.darwin_acl import ACLVerificationError
 from core.discovery import (
@@ -522,6 +523,364 @@ class AuthorityObservationTests(unittest.TestCase):
                 observation._check()
             control.unlink()
             (self.state / "old-control.lock").rename(control)
+
+    def _prepare_retry_files(self, *, existing=True):
+        totals = Path(self.paths["totals"])
+        totals.write_text("initial", encoding="utf-8")
+        totals.chmod(0o600)
+        control = self.state / "control.lock"
+        if existing:
+            control.write_bytes(b"control sentinel")
+            control.chmod(0o600)
+        return totals, control
+
+    def _replace_totals(self):
+        totals = Path(self.paths["totals"])
+        replacement = totals.with_name("replacement-ledger")
+        replacement.write_text("changed", encoding="utf-8")
+        replacement.chmod(0o600)
+        os.replace(replacement, totals)
+
+    def test_control_retries_only_preflight_acquisition_up_to_four(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        for success_at in (2, 3, 4):
+            with self.subTest(success_at=success_at):
+                attempts = []
+                def acquire(snapshot, *args, **kwargs):
+                    attempts.append(snapshot)
+                    if len(attempts) < success_at:
+                        self._replace_totals()
+                    return original(snapshot, *args, **kwargs)
+                with mock.patch.object(authority_module, "acquire_lock", side_effect=acquire), \
+                        mock.patch.object(authority_module.time, "sleep") as sleep:
+                    with locked_observation(self.root, self.paths, self.config) as obs:
+                        self.assertFalse(obs._control_created_any)
+                self.assertEqual(len(attempts), success_at)
+                self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * (success_at - 1))
+                self.assertFalse(lock_module._pending_fds)
+                self.assertFalse(lock_module._held_locks)
+
+    def test_control_nonretry_codes_and_missing_evidence(self):
+        self._prepare_retry_files()
+        codes = ("lock_conflict", "preflight_failed", "identity_changed", "identity_unknown",
+                 "access_unverified", "lock_order", "lock_missing", "lock_open_failed",
+                 "lock_unavailable", "unlock_failed", "release_unknown",
+                 "lock_release_unknown", "unknown-code", "preflight_changed")
+        for code in codes:
+            with self.subTest(code=code), \
+                    mock.patch.object(authority_module, "acquire_lock", side_effect=LockError(code)) as acquire, \
+                    mock.patch.object(authority_module.time, "sleep") as sleep:
+                with self.assertRaises(LockError) as caught:
+                    with locked_observation(self.root, self.paths, self.config):
+                        self.fail("unexpected success")
+                self.assertEqual(caught.exception.code, code)
+                acquire.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_control_requires_complete_and_exclusive_ledger_evidence(self):
+        self._prepare_retry_files()
+        before = discovery.inspect_runtime_identities(self.root, self.paths)
+        self._replace_totals()
+        after = discovery.inspect_runtime_identities(self.root, self.paths)
+        original = after.as_dict()
+        totals = original["totals"]
+        def changed(role, identity):
+            return replace(after, identities=tuple((key, identity if key == role else value)
+                                                  for key, value in after.identities))
+        cases = {
+            "incomplete": replace(after, identities=after.identities[:-1]),
+            "other-role": changed("log", replace(original["log"], inode=123)),
+            "mode": changed("totals", replace(totals, mode=totals.mode ^ 0o002)),
+            "link": changed("totals", replace(totals, final_was_link=True)),
+            "hardlink": changed("totals", replace(totals, link_count=2)),
+            "parent": changed("totals", replace(totals, trace=(("changed-parent",),) + totals.trace[1:])),
+            "missing": changed("totals", replace(totals, exists=False)),
+            "device": changed("totals", replace(totals, device=totals.device + 1)),
+            "uid": changed("totals", replace(totals, uid=totals.uid + 1)),
+            "gid": changed("totals", replace(totals, gid=totals.gid + 1)),
+        }
+        self.assertTrue(authority_module._retryable_control_change(
+            before, LockError("preflight_changed", observed_snapshot=after)))
+        for label, evidence in cases.items():
+            with self.subTest(label=label):
+                exc = LockError("preflight_changed", observed_snapshot=evidence)
+                with mock.patch.object(authority_module, "inspect_runtime_identities", return_value=before), \
+                        mock.patch.object(authority_module, "acquire_lock", side_effect=exc) as acquire, \
+                        mock.patch.object(authority_module.time, "sleep") as sleep:
+                    with self.assertRaises(LockError):
+                        with locked_observation(self.root, self.paths, self.config):
+                            self.fail("unexpected success")
+                    acquire.assert_called_once()
+                    sleep.assert_not_called()
+
+    def test_control_final_error_reaches_maccontrol_without_replaying_body(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        attempts, actions = [], []
+        def acquire(snapshot, *args, **kwargs):
+            attempts.append(snapshot)
+            if len(attempts) == 4:
+                raise LockError("lock_conflict")
+            self._replace_totals()
+            return original(snapshot, *args, **kwargs)
+        err = io.StringIO()
+        control = MacControl(self.root, authority=authority_module.MacInstallationAuthority(),
+                             config_path=self.config, out=io.StringIO(), err=err)
+        with mock.patch.object(authority_module, "acquire_lock", side_effect=acquire), \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            self.assertEqual(control._run("restart", lambda lease: actions.append(lease)), 1)
+        self.assertEqual(err.getvalue(),
+                         "Error: restart: control failed or state unknown (lock_conflict).\n")
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(actions, [])
+
+    def test_control_final_error_is_real_fourth_error(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        attempts = []
+        def acquire(snapshot, *args, **kwargs):
+            attempts.append(snapshot)
+            if len(attempts) == 4:
+                raise LockError("lock_conflict")
+            self._replace_totals()
+            return original(snapshot, *args, **kwargs)
+        with mock.patch.object(authority_module, "acquire_lock", side_effect=acquire), \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(LockError) as caught:
+                with locked_observation(self.root, self.paths, self.config):
+                    pass
+        self.assertEqual(caught.exception.code, "lock_conflict")
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_control_exhaustion_and_next_round_preparation_errors(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        for failure in ("exhausted", "path", "permission"):
+            with self.subTest(failure=failure):
+                attempts = []
+                def acquire(snapshot, *args, **kwargs):
+                    attempts.append(snapshot)
+                    self._replace_totals()
+                    return original(snapshot, *args, **kwargs)
+                original_inspect = authority_module.inspect_runtime_identities
+                original_verify = authority_module.verify_record_directory
+                def inspect(*args, **kwargs):
+                    if attempts and failure == "path":
+                        raise PreflightError("unknown_path", "synthetic path error")
+                    return original_inspect(*args, **kwargs)
+                def verify(*args, **kwargs):
+                    if attempts and failure == "permission":
+                        raise PreflightError("protection_unavailable", "synthetic permission error")
+                    return original_verify(*args, **kwargs)
+                with mock.patch.object(authority_module, "acquire_lock", side_effect=acquire), \
+                        mock.patch.object(authority_module, "inspect_runtime_identities", side_effect=inspect), \
+                        mock.patch.object(authority_module, "verify_record_directory", side_effect=verify), \
+                        mock.patch.object(authority_module.time, "sleep") as sleep:
+                    with self.assertRaises((LockError, PreflightError)) as caught:
+                        with locked_observation(self.root, self.paths, self.config):
+                            pass
+                self.assertEqual(caught.exception.code, {"exhausted": "preflight_changed",
+                    "path": "unknown_path", "permission": "protection_unavailable"}[failure])
+                self.assertEqual(len(attempts), 4 if failure == "exhausted" else 1)
+                self.assertEqual(sleep.call_count, 3 if failure == "exhausted" else 1)
+
+    def test_control_config_drift_rejected_recovery_does_not_capture_config(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        for drift in ("business", "runtime"):
+            with self.subTest(drift=drift):
+                attempts = []
+                def acquire(snapshot, *args, **kwargs):
+                    attempts.append(snapshot)
+                    self._replace_totals()
+                    path = self.config if drift == "business" else self.root / "config/runtime_paths.json"
+                    path.write_text(path.read_text() + "\n", encoding="utf-8")
+                    return original(snapshot, *args, **kwargs)
+                with mock.patch.object(authority_module, "acquire_lock", side_effect=acquire):
+                    with self.assertRaises(PreflightError) as caught:
+                        with locked_observation(self.root, self.paths, self.config):
+                            pass
+                self.assertEqual(caught.exception.code,
+                                 "config_changed" if drift == "business" else "runtime_changed")
+                self.assertEqual(len(attempts), 1)
+        attempts = []
+        def recovery_acquire(snapshot, *args, **kwargs):
+            attempts.append(snapshot)
+            if len(attempts) == 1:
+                self._replace_totals()
+            return original(snapshot, *args, **kwargs)
+        with mock.patch.object(authority_module, "acquire_lock", side_effect=recovery_acquire), \
+                mock.patch.object(authority_module, "_capture_business", side_effect=AssertionError), \
+                mock.patch.object(authority_module, "_capture", side_effect=AssertionError):
+            with locked_observation(self.root, self.paths, self.config, recovery=True):
+                pass
+        self.assertEqual(len(attempts), 2)
+
+    def test_control_body_and_check_failures_do_not_retry(self):
+        self._prepare_retry_files()
+        original = authority_module.acquire_lock
+        for where in ("check", "body"):
+            with self.subTest(where=where), \
+                    mock.patch.object(authority_module, "acquire_lock", wraps=original) as acquire, \
+                    mock.patch.object(authority_module.time, "sleep") as sleep:
+                patcher = (mock.patch.object(authority_module.InstallationObservation, "_check",
+                                             side_effect=LockError("preflight_changed"))
+                           if where == "check" else contextlib.nullcontext())
+                body = []
+                with patcher, self.assertRaises(LockError):
+                    with locked_observation(self.root, self.paths, self.config):
+                        body.append(True)
+                        raise LockError("preflight_changed")
+                self.assertEqual(len(body), 0 if where == "check" else 1)
+                acquire.assert_called_once()
+                sleep.assert_not_called()
+                self.assertFalse(lock_module._held_locks)
+
+    def test_control_created_lock_is_reused_without_truncation_or_leaks(self):
+        _, control = self._prepare_retry_files(existing=False)
+        original_fresh = lock_module._fresh
+        original_acquire = authority_module.acquire_lock
+        fresh_calls = []
+        attempts = []
+        created_exception = []
+        def fresh(snapshot):
+            fresh_calls.append(snapshot)
+            if len(fresh_calls) in (2, 4):
+                self._replace_totals()
+            return original_fresh(snapshot)
+        def acquire(snapshot, *args, **kwargs):
+            attempts.append(snapshot.as_dict()["control.lock"].exists)
+            try:
+                return original_acquire(snapshot, *args, **kwargs)
+            except LockError as exc:
+                created_exception.append(exc)
+                raise
+        original_open = os.open
+        opens = []
+        def open_file(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(control) and flags & os.O_RDWR:
+                opens.append(flags)
+            return original_open(path, flags, *args, **kwargs)
+        with mock.patch.object(lock_module, "_fresh", side_effect=fresh), \
+                mock.patch.object(authority_module, "acquire_lock", side_effect=acquire), \
+                mock.patch.object(lock_module.os, "open", side_effect=open_file):
+            with locked_observation(self.root, self.paths, self.config) as obs:
+                self.assertTrue(obs._control_created_any)
+                self.assertEqual(created_exception[0].opened_identity.st_ino, control.stat().st_ino)
+                self.assertEqual(control.read_bytes(), b"")
+                self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o600)
+        self.assertEqual(attempts, [False, True, True])
+        self.assertEqual([exc.created for exc in created_exception], [True, False])
+        self.assertIsNone(created_exception[1].opened_identity)
+        self.assertTrue(opens[0] & os.O_EXCL)
+        self.assertTrue(all(not flags & (os.O_CREAT | os.O_EXCL | os.O_TRUNC)
+                            for flags in opens[1:]))
+        self.assertFalse(lock_module._pending_fds)
+        self.assertFalse(lock_module._held_locks)
+
+    def test_control_created_file_replacement_or_loss_stops_retry(self):
+        _, control = self._prepare_retry_files(existing=False)
+        original_fresh = lock_module._fresh
+        for mutation in ("replace", "remove", "link", "unsafe"):
+            if control.exists() or control.is_symlink():
+                control.unlink()
+            calls = []
+            def fresh(snapshot):
+                calls.append(snapshot)
+                if len(calls) == 2:
+                    self._replace_totals()
+                return original_fresh(snapshot)
+            def sleep(_seconds):
+                if mutation == "replace":
+                    control.rename(self.state / "old-control")
+                    control.write_bytes(b"")
+                    control.chmod(0o600)
+                elif mutation == "remove":
+                    control.unlink()
+                elif mutation == "link":
+                    control.unlink()
+                    control.symlink_to(Path(self.paths["totals"]))
+                else:
+                    control.chmod(0o666)
+            with self.subTest(mutation=mutation), \
+                    mock.patch.object(lock_module, "_fresh", side_effect=fresh), \
+                    mock.patch.object(authority_module, "acquire_lock", wraps=authority_module.acquire_lock) as acquire, \
+                    mock.patch.object(authority_module.time, "sleep", side_effect=sleep):
+                with self.assertRaises((LockError, PreflightError)):
+                    with locked_observation(self.root, self.paths, self.config):
+                        pass
+                self.assertEqual(acquire.call_count, 1)
+                self.assertFalse(lock_module._pending_fds)
+                self.assertFalse(lock_module._held_locks)
+
+    def test_control_exclusive_create_race_does_not_take_over(self):
+        _, control = self._prepare_retry_files(existing=False)
+        original_open = os.open
+        def race(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(control) and flags & os.O_EXCL:
+                control.write_text("other process", encoding="utf-8")
+            return original_open(path, flags, *args, **kwargs)
+        with mock.patch.object(lock_module.os, "open", side_effect=race), \
+                mock.patch.object(authority_module, "acquire_lock", wraps=authority_module.acquire_lock) as acquire, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(LockError) as caught:
+                with locked_observation(self.root, self.paths, self.config):
+                    pass
+        self.assertEqual(caught.exception.code, "lock_open_failed")
+        self.assertEqual(control.read_text(), "other process")
+        acquire.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_control_failed_unlock_no_retry_or_fd_leak(self):
+        self.addCleanup(setattr, lock_module, "_posix_release_unknown",
+                        lock_module._posix_release_unknown)
+        self._prepare_retry_files(existing=False)
+        original_fresh = lock_module._fresh
+        original_lock = lock_module._lock_fd
+        calls, fds = [], []
+        def fresh(snapshot):
+            calls.append(snapshot)
+            if len(calls) == 2:
+                self._replace_totals()
+            return original_fresh(snapshot)
+        def lock(fd, *, unlock=False):
+            fds.append(fd)
+            original_lock(fd, unlock=unlock)
+            if unlock:
+                raise OSError("injected unlock failure")
+        with mock.patch.object(lock_module, "_fresh", side_effect=fresh), \
+                mock.patch.object(lock_module, "_lock_fd", side_effect=lock), \
+                mock.patch.object(authority_module, "acquire_lock", wraps=authority_module.acquire_lock) as acquire, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(LockError) as caught:
+                with locked_observation(self.root, self.paths, self.config):
+                    pass
+        self.assertEqual(caught.exception.code, "lock_release_unknown")
+        self.assertTrue(caught.exception.created)
+        self.assertTrue(lock_module._posix_release_unknown)
+        acquire.assert_called_once()
+        sleep.assert_not_called()
+        self.assertFalse(lock_module._pending_fds)
+        self.assertFalse(lock_module._held_locks)
+        with self.assertRaises(OSError):
+            os.fstat(fds[-1])
+
+    def test_control_real_other_process_conflict_never_waits(self):
+        _, control = self._prepare_retry_files()
+        child = Child(_LOCK_CHILD, control)
+        self.addCleanup(child.close)
+        with mock.patch.object(authority_module, "acquire_lock", wraps=authority_module.acquire_lock) as acquire, \
+                mock.patch.object(authority_module.time, "sleep") as sleep:
+            with self.assertRaises(LockError) as caught:
+                with locked_observation(self.root, self.paths, self.config):
+                    pass
+        self.assertEqual(caught.exception.code, "lock_conflict")
+        acquire.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual(child.command("unlock"), "unlocked")
 
     def test_transient_protection_change_rechecks_but_permission_denial_does_not(self):
         with locked_observation(self.root, self.paths) as observation:

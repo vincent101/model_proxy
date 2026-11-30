@@ -20,11 +20,16 @@ from core.runtime_paths import PATH_KEYS
 
 
 class LockError(RuntimeError):
-    def __init__(self, code: str, *, created: bool | None = False):
+    def __init__(self, code: str, *, created: bool | None = False,
+                 observed_snapshot: PathPreflight | None = None,
+                 opened_identity: os.stat_result | None = None):
         super().__init__(code)
         self.code = code
         # A lock file created before a later failure is never silently deleted.
         self.created = created
+        # Internal retry evidence only; never included in str(exc) or external output.
+        self.observed_snapshot = observed_snapshot
+        self.opened_identity = opened_identity
         self.release_unknown = code in ("release_unknown", "lock_release_unknown")
 
 
@@ -32,6 +37,10 @@ class LockError(RuntimeError):
 _fork_guard = threading.RLock()
 _held_locks = set()
 _pending_fds = set()
+# A failed close may already have freed the fd for reuse, so never close it
+# again, even after fork. If still open, the child may prolong its lock.
+_release_unknown_fds: set[int] = set()
+_posix_release_unknown: bool = False
 # A Windows release with an unknown result disables further Windows lock
 # acquisition in this process. This is not a cross-process persistent freeze.
 _windows_release_unknown = False
@@ -320,6 +329,8 @@ def _acquire_with_guard(snapshot, role, *, create, access_verifier, anchor):
     if os.name == "nt":
         return _acquire_windows_with_guard(snapshot, role, create=create,
                                            access_verifier=access_verifier, anchor=anchor)
+    if _posix_release_unknown:
+        raise LockError("lock_release_unknown")
     _require_verified_fork_safety()
     if role == "lock":
         if not isinstance(anchor, HeldLock):
@@ -332,7 +343,11 @@ def _acquire_with_guard(snapshot, role, *, create, access_verifier, anchor):
                 return _acquire_lock_locked(snapshot, role, create=create,
                                             access_verifier=access_verifier, anchor=anchor)
             finally:
-                anchor._pending_children -= 1
+                # A release-unknown, including a cleanup interrupt, may leave
+                # exclusion held. Keep the parent pinned rather than claiming
+                # both locks are released; ordinary failures still decrement.
+                if not _posix_release_unknown:
+                    anchor._pending_children -= 1
     return _acquire_lock_locked(snapshot, role, create=create,
                                 access_verifier=access_verifier, anchor=anchor)
 
@@ -574,6 +589,7 @@ def _acquire_lock_locked(
     the built-in mode check does not prove ACLs. A successful primitive is
     not proof of service/process ownership. Windows requires native testing.
     """
+    global _posix_release_unknown
     if os.name not in ("posix", "nt"):
         raise LockError("platform_unverified")
     _require_verified_fork_safety()
@@ -596,8 +612,9 @@ def _acquire_lock_locked(
             raise LockError("identity_unknown") from None
         if (anchor_stat.st_dev, anchor_stat.st_ino) != (anchor_info.device, anchor_info.inode):
             raise LockError("identity_changed")
-    if _fresh(snapshot) != snapshot:
-        raise LockError("preflight_changed")
+    observed = _fresh(snapshot)
+    if observed != snapshot:
+        raise LockError("preflight_changed", observed_snapshot=observed)
     identities = snapshot.as_dict()
     expected = identities[role]
     target = Path(expected.canonical)
@@ -648,23 +665,52 @@ def _acquire_lock_locked(
             current = after[name]
             if name != role or before.exists:
                 if before != current:
-                    raise LockError("preflight_changed", created=created)
+                    raise LockError("preflight_changed", created=created,
+                                    observed_snapshot=post,
+                                    opened_identity=opened if created else None)
             elif (not current.exists or current.canonical != before.canonical
                   or current.trace[:-1] != before.trace
                   or (current.device, current.inode) != (opened.st_dev, opened.st_ino)):
-                raise LockError("preflight_changed", created=created)
+                raise LockError("preflight_changed", created=created,
+                                observed_snapshot=post,
+                                opened_identity=opened if created else None)
+        # A verifier can re-enter acquisition and freeze the process. Check
+        # before HeldLock registration so the exception path owns the fd alone.
+        if _posix_release_unknown:
+            raise LockError("lock_release_unknown", created=created)
         held = HeldLock(fd, role, post, parent=anchor if role == "lock" else None)
         _pending_fds.discard(fd)
         return held
-    except BaseException:
-        _pending_fds.discard(fd)
+    except BaseException as exc:
+        release_unknown = False
+        cleanup_interrupt = None
         if locked:
             try:
                 _lock_fd(fd, unlock=True)
-            except OSError:
-                pass
+            except BaseException as close_exc:
+                release_unknown = True
+                if not isinstance(close_exc, Exception):
+                    cleanup_interrupt = close_exc
         try:
             os.close(fd)
-        except OSError:
-            pass
+        except BaseException as close_exc:
+            release_unknown = True
+            # The fd may already be closed and reused: record it, but never
+            # close it again, including in the fork-child pending-fd handler.
+            _pending_fds.discard(fd)
+            _release_unknown_fds.add(fd)
+            if not isinstance(close_exc, Exception):
+                cleanup_interrupt = close_exc
+        else:
+            _pending_fds.discard(fd)
+        if release_unknown:
+            # Exclusion is unknown; freeze subsequent POSIX acquisitions in
+            # this process rather than risk acquiring under uncertain locks.
+            _posix_release_unknown = True
+            if cleanup_interrupt is not None:
+                raise cleanup_interrupt
+            if isinstance(exc, Exception):
+                raise LockError("lock_release_unknown", created=created) from None
+            # Preserve interrupt/exit semantics after freezing lock acquisition.
+            raise
         raise
