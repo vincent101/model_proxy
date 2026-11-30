@@ -1093,23 +1093,41 @@ class TestFormatActiveSessions(unittest.TestCase):
         self.assertIn("opus/kimi-k3-sankuai-3339(", joined)
         self.assertNotIn("glm-52-3339(", joined)
 
-    def test_fo_shown_only_when_gt_zero(self):
-        """fo>0 时显示 fo=，fo=0 时不显示。"""
+    def test_fo_always_rendered_including_zero(self):
+        """fo= 恒显示（含 0）：它是表格的一列，缺值会让其后各列错位。"""
         sessions_with_fo = {
             "aaa11111-xxxx": self._make_agg(n=3, fail=1, fo=2,
                                             last_status="200"),
         }
-        lines = _format_active_sessions(self._make_result(sessions_with_fo))
-        joined = "\n".join(lines)
+        joined = "\n".join(_format_active_sessions(self._make_result(sessions_with_fo)))
         self.assertIn("fo=2", joined)
 
         sessions_no_fo = {
             "bbb22222-xxxx": self._make_agg(n=3, fail=0, fo=0,
                                             last_status="200"),
         }
-        lines = _format_active_sessions(self._make_result(sessions_no_fo))
-        joined = "\n".join(lines)
-        self.assertNotIn("fo=", joined)
+        joined = "\n".join(_format_active_sessions(self._make_result(sessions_no_fo)))
+        self.assertIn("fo=0", joined)
+
+        # 对齐核心：fo 位数变化时，其后时间列不能被推走
+        wide = {"aaa11111-xxxx": self._make_agg(n=3, fail=1, fo=12,
+                                                last_status="200"),
+                "bbb22222-xxxx": self._make_agg(n=3, fail=0, fo=0,
+                                                last_status="200")}
+        rows = [l for l in _format_active_sessions(self._make_result(wide))
+                if "n=3" in l]
+        self.assertEqual(len(rows), 2, rows)
+        # fo 单元格右对齐：右边缘一致（左边缘因位数不同而不同，属预期）
+        self.assertEqual(rows[0].index("fo=") + len("fo=12"),
+                         rows[1].index("fo=") + len("fo=0"),
+                         f"fo= 右边缘未对齐:\n{rows[0]!r}\n{rows[1]!r}")
+        # 其后时间列必须同列（这才是用户抱怨的错位）
+        import re as _re
+        ts0 = _re.search(r"\d\d:\d\d", rows[0]).group(0)
+        ts1 = _re.search(r"\d\d:\d\d", rows[1]).group(0)
+        self.assertEqual(ts0, ts1, f"时间列取值不一致: {ts0!r} vs {ts1!r}")
+        self.assertEqual(rows[0].index(ts0), rows[1].index(ts0),
+                         f"时间列被 fo 位数推走:\n{rows[0]!r}\n{rows[1]!r}")
 
     def test_max_20_rows_cap(self):
         """超过 20 个 session 时显示上限 + 另有 N 个。"""

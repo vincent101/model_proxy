@@ -718,7 +718,8 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
                             forbidden_reference_token: str | None = None) -> list[str]:
     """渲染活跃 session 段（header + 每 session 一行 + FAIL err 续行）。
 
-    行格式：`[name · ]sid8  state n=N fail=F [fo=K]  HH:MM   [client, route]  tier/supply(pct%) ...`
+    行格式：`[name · ]sid8  state  n=N  fail=F  fo=K  HH:MM  [client, route]  tier/supply(pct%) ...`
+    `fo=` 恒显示（含 0）：它是表格中的一列，缺值会让其后各列错位。
     session_names 为本机会话记录派生的 {sessionId: name}（CC 注册表 + Codex rollout），命中时
     行首附 name；id 列宽随内容动态放宽（≥8），命名行与未命名行各自对齐。
     链路为窗口内 (tier, supply) 分布按次数降序；route 取窗口内主 route，
@@ -788,7 +789,8 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
     err_lines: list[str] = []
 
     for (sid, agg, state), id_str in zip(shown, id_strs):
-        fo_part = f" fo={agg['fo']}" if agg["fo"] > 0 else ""
+        # 始终渲染 fo=（含 0）：该列是表格中的一列，缺值会让其后各列错位
+        fo_part = f"fo={agg['fo']}"
         ts_str = agg["last_ts"].strftime("%H:%M") if agg["last_ts"] else "--:--"
 
         # 主 route（2026-11-06：去掉 strategy token 括注——行内已有 [token] client
@@ -838,7 +840,7 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
             # 200 是绝大多数、属噪声；非 200 是 FAIL 证据，留在行尾
             status_part = f"  {agg['last_status']}" if agg["last_status"] != "200" else ""
             row_cells.append([id_str, state, f"n={agg['n']}", f"fail={agg['fail']}",
-                              fo_part.strip(), ts_str, tags_seg,
+                              fo_part, ts_str, tags_seg,
                               "  ".join(chain_parts) + status_part])
 
         # FAIL err 续行：与主行同批登记，渲染后紧跟其主行插入
