@@ -335,11 +335,12 @@ class TestStatusFormatFromJson(unittest.TestCase):
             joined = "\n".join(_format_status_from_json(
                 data, cfg_path, totals_path, log_path=log_path))
             s1_line = next(l for l in joined.splitlines() if " s1 " in l)
-            self.assertIn("fail", s1_line)
-            self.assertIn("60%", s1_line)   # ok% = 3/5，不是 fail%
+            self.assertIn("fail=2", s1_line)   # 2/5 失败，状态仍 ok（阈值 30%）
+            self.assertNotIn("%", s1_line, "ok% 列已删除")
             s2_line = next(l for l in joined.splitlines() if " s2 " in l)
             self.assertIn("low", s2_line)
-            self.assertNotIn("50%", s2_line)
+            self.assertIn("fail=2", s2_line)
+            self.assertNotIn("%", s2_line)
 
     def test_cooldown_listed(self):
         """有 cooldown 时列 supply 剩余秒。"""
@@ -1012,10 +1013,10 @@ class TestFormatActiveSessions(unittest.TestCase):
                                "route_pool": [{"route_id": "nation1", "weight": 1}]}]}
         lines = _format_active_sessions(self._make_result(sessions), cfg)
         joined = "\n".join(lines)
-        self.assertIn("nation1 ", joined)
+        self.assertIn("[nation1]", joined)
         self.assertNotIn("nation1(", joined)
-        self.assertIn("sonnet/glm-52-3339(60%)", joined)
-        self.assertIn("opus/kimi-k3-3339(40%)", joined)
+        self.assertIn("sonnet/glm-52-sankuai-3339(60%)", joined)
+        self.assertIn("opus/kimi-k3-sankuai-3339(40%)", joined)
         # 分布降序：sonnet(60%) 在 opus(40%) 前
         self.assertLess(joined.index("sonnet/"), joined.index("opus/kimi"))
 
@@ -1064,8 +1065,8 @@ class TestFormatActiveSessions(unittest.TestCase):
         self.assertIn("1 warn", header)
         self.assertIn("1 FAIL", header)
 
-    def test_all_lines_le_80_width(self):
-        """所有 session 行 display_width ≤ 80。"""
+    def test_full_supply_ids_are_not_shortened(self):
+        """链路展示完整 supply id；不再有 80 列上限（完整 id 必然超宽）。"""
         now = datetime.now()
         sessions = {
             "2896beec-d221-4013-a073-1ae74010a865": self._make_agg(
@@ -1087,10 +1088,10 @@ class TestFormatActiveSessions(unittest.TestCase):
                 last_supply="kimi-k3-sankuai-3339"),
         }
         lines = _format_active_sessions(self._make_result(sessions))
-        for line in lines:
-            self.assertLessEqual(
-                display_width(line), 80,
-                f"line exceeds 80: {line!r} (width={display_width(line)})")
+        joined = "\n".join(lines)
+        self.assertIn("sonnet/glm-52-sankuai-3339(", joined)
+        self.assertIn("opus/kimi-k3-sankuai-3339(", joined)
+        self.assertNotIn("glm-52-3339(", joined)
 
     def test_fo_shown_only_when_gt_zero(self):
         """fo>0 时显示 fo=，fo=0 时不显示。"""
@@ -1283,7 +1284,7 @@ class TestStatusFormatWithSessions(unittest.TestCase):
         }
 
     def test_named_session_annotated(self):
-        """注册表命中 → 行首 `name · uuid8`，段标题注明 name 取自本机会话记录。"""
+        """注册表命中 → 行首 `name · uuid8`；段标题不再附加来源说明。"""
         now = datetime.now()
         sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
         with tempfile.TemporaryDirectory() as td:
@@ -1303,7 +1304,7 @@ class TestStatusFormatWithSessions(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertIn("notevault-42 · b6ceb46d", joined)
         header = next(ln for ln in lines if ln.startswith("active sessions"))
-        self.assertIn("name 取自本机会话记录", header)  # 段标题一次性注明
+        self.assertNotIn("name 取自本机会话记录", header)
 
     def test_unnamed_session_plain_uuid8_no_note(self):
         """注册表未命中 → 仅 uuid8、无 name 标注，段标题不加注册快照说明。"""
@@ -1390,7 +1391,7 @@ class TestStatusFormatWithSessions(unittest.TestCase):
         joined = "\n".join(lines)
         # uuid 后两位对齐 status 行首的 uuid8，便于核对
         self.assertIn("notevault-ab · 01a1a4ab", joined)
-        self.assertIn("[codex]", joined)
+        self.assertIn("[codex, nation1]", joined)
 
     def test_cc_name_wins_over_codex_for_same_uuid(self):
         """同一 UUID 两源都有名时，CC 注册表是权威名。"""
@@ -1454,23 +1455,45 @@ class TestActiveSessionClientLabel(unittest.TestCase):
         return {"sessions": {"abc12345-xxxx": agg},
                 "truncated": False, "log_missing": False}
 
-    def test_cc_label(self):
+    def test_cc_label_merged_with_route(self):
         lines = _format_active_sessions(self._result({"cc": 5}))
-        self.assertIn("[cc]", lines[1])
-        self.assertNotIn("[codex]", lines[1])
+        self.assertIn("[cc, r1]", lines[1])
+        self.assertNotIn("[codex", lines[1])
 
-    def test_codex_label(self):
+    def test_codex_label_merged_with_route(self):
         lines = _format_active_sessions(self._result({"codex": 5}))
-        self.assertIn("[codex]", lines[1])
+        self.assertIn("[codex, r1]", lines[1])
 
     def test_mixed_tokens_major_first(self):
         lines = _format_active_sessions(self._result({"codex": 4, "cc": 1}))
-        self.assertIn("[codex,cc]", lines[1])
+        self.assertIn("[codex, cc, r1]", lines[1])
 
-    def test_missing_tokens_no_label(self):
+    def test_missing_tokens_route_only_label(self):
         agg = self._result({"cc": 1})["sessions"]["abc12345-xxxx"]
         del agg["tokens"]
         lines = _format_active_sessions(
             {"sessions": {"abc12345-xxxx": agg}, "truncated": False,
              "log_missing": False})
+        self.assertIn("[r1]", lines[1])
+        self.assertNotIn("cc", lines[1])
+
+    def test_no_tokens_no_route_no_bracket(self):
+        agg = self._result({"cc": 1})["sessions"]["abc12345-xxxx"]
+        del agg["tokens"]
+        agg["routes"] = {}
+        agg["last_route"] = ""
+        lines = _format_active_sessions(
+            {"sessions": {"abc12345-xxxx": agg}, "truncated": False,
+             "log_missing": False})
         self.assertNotIn("[", lines[1])
+
+    def test_200_status_hidden_non_200_at_tail(self):
+        """200 不输出状态列；非 200 作为行尾 FAIL 证据保留。"""
+        ok_lines = _format_active_sessions(self._result({"cc": 5}))
+        self.assertNotIn("200", ok_lines[1])
+        agg = self._result({"cc": 5})["sessions"]["abc12345-xxxx"]
+        agg["last_status"] = "501"
+        lines = _format_active_sessions(
+            {"sessions": {"abc12345-xxxx": agg}, "truncated": False,
+             "log_missing": False})
+        self.assertTrue(lines[1].endswith("  501"), lines[1])

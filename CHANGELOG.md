@@ -2,6 +2,27 @@
 
 ## 未发布
 
+### status 输出改版：供给段与活跃 session 段对齐
+
+**供给段**：标题由 `supply health (last 30min · tail · ttft=p50 首token ·
+tps=输出tok/s)` 改为计数行 `supply health (30min): {n}  ({ok} ok · {warn} warn)`
+（`low` 计入 ok，`cool`/`fail`/`flaky` 计入 warn，0 值项省略）。行格式去掉
+`ok%` 列，改为 `<id> <state> n=N fail=F HH:MM ttft=… tps=…`；`ttft`/`tps`
+前缀承接原图例语义，时间列为窗口内最近一次请求（`load_supply_stats` 新增
+`last_ts`）。
+
+**活跃 session 段**：client token 与主 route 合并进同一个方括号
+（`[cc, openai1]`），route 不再单独成列；`200` 状态不再渲染（仅非 200 展示，
+留作 FAIL 证据）；链路间改两个空格；段标题的「name 取自本机会话记录」说明移除
+（行首 `name · uuid8` 展示不变）。
+
+**进程头**：`started` 时间由 `%b %d %H:%M` 改为 `%m-%d %H:%M`。
+
+**supply id 不再缩写**：删除 `_short_supply`（原先把 `-sankuai`/`-openai`
+从 id 里删掉，导致显示值与配置值不一致），链路一律显示完整 supply id。
+安全守卫同步改为比较原值——原先比较的是缩写后的值，在 id 变化时会漏判。
+
+
 ### 修复 restart 因取锁前置与账本改写竞态而偶发失败
 
 **现象**：`restart` 在有流量时约 1%~1.5% 概率报
