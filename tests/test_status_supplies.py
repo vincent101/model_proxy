@@ -118,6 +118,26 @@ class TestTps(unittest.TestCase):
         self.assertIsNone(stats["s1"]["tps"])
 
 
+class TestLastTs(unittest.TestCase):
+    def test_takes_max_ts_in_window(self):
+        now = datetime.now()
+        rows = [row(minutes_ago=20, now=now), row(minutes_ago=5, now=now),
+                row(minutes_ago=12, now=now)]
+        last = f.load_supply_stats(rows, now=now)["s1"]["last_ts"]
+        self.assertEqual(last, now - timedelta(minutes=5))
+
+    def test_none_without_samples(self):
+        self.assertEqual(f.load_supply_stats([row(minutes_ago=31)]), {})
+
+    def test_per_supply_isolated(self):
+        now = datetime.now()
+        rows = [row(supply="s1", minutes_ago=25, now=now),
+                row(supply="s2", minutes_ago=2, now=now)]
+        stats = f.load_supply_stats(rows, now=now)
+        self.assertEqual(stats["s1"]["last_ts"], now - timedelta(minutes=25))
+        self.assertEqual(stats["s2"]["last_ts"], now - timedelta(minutes=2))
+
+
 class TestStateResolution(unittest.TestCase):
     def stat(self, n, fail):
         return {"n": n, "fail": fail, "ok_pct": 100.0 * (n - fail) / n,
@@ -167,17 +187,42 @@ class TestCodeClipping(unittest.TestCase):
 
 
 class TestRendering(unittest.TestCase):
-    def test_header_has_only_window_and_legend(self):
-        """标题行 = supply health (last 30min · 图例)，不含任何计数项。"""
+    def test_header_is_count_line_without_legend(self):
+        """标题行 = supply health (30min): total (ok · warn)，legend 已移除。"""
         lines = f._format_supplies(self.CFG, {}, cooldown={}, stream_health=None,
                                    truncated=False, log_missing=True, refs={"s1": ["x"]})
         header = lines[0]
-        self.assertTrue(header.startswith("supply health ("), header)
-        self.assertIn("last 30min", header)
-        self.assertIn("ttft=p50", header)
-        self.assertIn("tps=输出tok/s", header)
-        for gone in ("cooldown 0/", "degraded 0", "overrides "):
-            self.assertNotIn(gone, header, f"计数项 {gone!r} 应已移除")
+        self.assertEqual(header, "supply health (30min): 0")
+        for gone in ("last 30min", "tail", "ttft=p50", "tps=输出tok/s",
+                     "cooldown 0/", "degraded 0", "overrides "):
+            self.assertNotIn(gone, header, f"图例/计数项 {gone!r} 应已移除")
+
+    def test_header_counts_ok_warn_mapping(self):
+        """ok = ok+low，warn = cool/fail/flaky；计数段只列 >0 项。"""
+        stats = {
+            "s1": {"n": 9, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
+                   "tps": 50.0, "codes": {}, "last_ts": datetime.now()},
+            "s2": {"n": 3, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
+                   "tps": 50.0, "codes": {}, "last_ts": datetime.now()},
+            "s3": {"n": 10, "fail": 5, "ok_pct": 50.0, "ttft_ms": None,
+                   "tps": None, "codes": {"http_500": 5}, "last_ts": datetime.now()},
+            "s4": {"n": 8, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
+                   "tps": 50.0, "codes": {}, "last_ts": datetime.now()},
+        }
+        cfg = {"supplies": [{"id": "s1"}, {"id": "s2"}, {"id": "s3"}, {"id": "s4"}],
+               "routes": [{"id": "r1", "tiers": {"opus": ["s1", "s2", "s3", "s4"]}}]}
+        lines = f._format_supplies(
+            cfg, stats, cooldown={"s4": {"remain": 42, "reason": "http_429"}},
+            stream_health=None, truncated=False, log_missing=False,
+            refs={"s1": ["x"], "s2": ["x"], "s3": ["x"], "s4": ["x"]})
+        # s1 ok / s2 low(计 ok) / s3 fail(计 warn) / s4 cool(计 warn)
+        self.assertEqual(lines[0], "supply health (30min): 4  (2 ok · 2 warn)")
+
+    def test_header_omits_empty_count_segment(self):
+        """ok/warn 都为 0 时省略计数括号。"""
+        lines = f._format_supplies(self.CFG, {}, cooldown={}, stream_health=None,
+                                   truncated=False, log_missing=False, refs={})
+        self.assertEqual(lines[0], "supply health (30min): 0")
 
     def test_idle_rows_are_hidden(self):
         """窗口内零请求的供给不占行。"""
@@ -201,14 +246,44 @@ class TestRendering(unittest.TestCase):
     CFG = {"supplies": [{"id": "s1"}, {"id": "s2"}],
            "routes": [{"id": "r1", "tiers": {"opus": ["s1"]}}]}
 
-    def test_low_samples_renders_dash(self):
+    def test_low_samples_row_has_no_ok_pct(self):
         stats = {"s1": {"n": 3, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
                         "tps": 50.0, "codes": {}}}
         lines = f._format_supplies(self.CFG, stats, cooldown={}, stream_health=None,
                                    truncated=False, log_missing=False, refs={"s1": ["x"]})
         line = next(l for l in lines if " s1 " in l)
         self.assertIn("low", line)
-        self.assertIn(" - ", line, "样本不足不给成功率")
+        self.assertNotIn("%", line, "ok% 列已整列删除")
+        self.assertIn("n=3  fail=0", line)
+
+    def test_row_format_columns_and_spacing(self):
+        """行格式：id  state  n=  fail=  HH:MM   ttft=   tps=  尾部失败码。"""
+        stats = {"s1": {"n": 97, "fail": 3, "ok_pct": 96.9, "ttft_ms": 1100,
+                        "tps": 139.4, "codes": {"http_500": 3},
+                        "last_ts": datetime(2026, 11, 30, 10, 24)},
+                 "s2": {"n": 10, "fail": 5, "ok_pct": 50.0, "ttft_ms": None,
+                        "tps": None, "codes": {"http_500": 5},
+                        "last_ts": datetime(2026, 11, 30, 10, 20)}}
+        cfg = {"supplies": [{"id": "s1"}, {"id": "s2"}],
+               "routes": [{"id": "r1", "tiers": {"opus": ["s1", "s2"]}}]}
+        lines = f._format_supplies(cfg, stats, cooldown={}, stream_health=None,
+                                   truncated=False, log_missing=False,
+                                   refs={"s1": ["x"], "s2": ["x"]})
+        ok_line = next(l for l in lines if " s1 " in l)
+        self.assertTrue(ok_line.startswith("  " + "s1".ljust(26) + " "), repr(ok_line))
+        self.assertIn("n=97  fail=3  10:24   ttft=1.1s   tps=139", ok_line)
+        fail_line = next(l for l in lines if " s2 " in l)
+        self.assertIn("n=10  fail=5  10:20   ttft=-   tps=-", fail_line)
+        self.assertIn("  http 500×5", fail_line)
+
+    def test_row_without_last_ts_uses_placeholder(self):
+        """无 last_ts 时时间列渲染 --:--。"""
+        stats = {"s1": {"n": 3, "fail": 0, "ok_pct": 100.0, "ttft_ms": None,
+                        "tps": None, "codes": {}, "last_ts": None}}
+        lines = f._format_supplies(self.CFG, stats, cooldown={}, stream_health=None,
+                                   truncated=False, log_missing=False, refs={"s1": ["x"]})
+        line = next(l for l in lines if " s1 " in l)
+        self.assertIn("fail=0  --:--", line)
 
     def test_cool_line_shows_remaining_and_reason(self):
         stats = {"s1": {"n": 9, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
@@ -229,10 +304,11 @@ class TestRendering(unittest.TestCase):
         self.assertNotIn("unreferenced", joined)
         self.assertNotIn("s2", joined)
 
-    def test_truncated_marker(self):
+    def test_truncated_param_no_longer_rendered(self):
+        """truncated 图例随 legend 移除；参数签名保留但不再出现在标题。"""
         lines = f._format_supplies(self.CFG, {}, cooldown={}, stream_health=None,
                                    truncated=True, log_missing=False, refs={})
-        self.assertIn("tail", lines[0])
+        self.assertEqual(lines[0], "supply health (30min): 0")
 
 
 if __name__ == "__main__":

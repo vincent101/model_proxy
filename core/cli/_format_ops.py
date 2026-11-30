@@ -278,14 +278,6 @@ def parse_access_line(line: str) -> dict | None:
     }
 
 
-def _short_supply(sid: str) -> str:
-    """supply id 缩写：去掉 vendor 段（-sankuai / -openai）。
-
-    kimi-k3-sankuai-3339 → kimi-k3-3339；glm-52-sankuai-openai-3339 → glm-52-3339。
-    """
-    return sid.replace("-sankuai", "").replace("-openai", "")
-
-
 def tail_access_rows(log_path: str, *, tail_bytes: int = 2 * 1024 * 1024) -> dict:
     """读日志末 tail_bytes 并解析出全部 ACCESS 行。
 
@@ -469,7 +461,7 @@ def load_supply_stats(rows, *, now: datetime | None = None,
                       window_minutes: int = SUPPLY_WINDOW_MINUTES) -> dict[str, dict]:
     """把已解析的 ACCESS 行按 supply 聚合成窗口统计。
 
-    返回 ``{supply_id: {"n", "fail", "ok_pct", "ttft_ms", "tps", "codes"}}``：
+    返回 ``{supply_id: {"n", "fail", "ok_pct", "ttft_ms", "tps", "codes", "last_ts"}}``：
 
     - ``ttft_ms``：成功流式行 ``first_event_ms`` 的**中位数**（p50，抗思考长尾）；
       窗口内没有可用样本时为 None（非流式请求不产生该字段）。
@@ -478,6 +470,7 @@ def load_supply_stats(rows, *, now: datetime | None = None,
       短回答（几十 token）严重虚高。
     - ``codes``：失败行的错误码计数（``final_error`` 优先，回退
       ``http_<status>`` / ``invalid_stream``），用于显示最高频失败原因。
+    - ``last_ts``：窗口内该 supply 最近一条样本的时间（``datetime``），无样本为 None。
     """
     if now is None:
         now = datetime.now()
@@ -490,9 +483,11 @@ def load_supply_stats(rows, *, now: datetime | None = None,
         sid = parsed.get("supply") or "(none)"
         item = agg.setdefault(sid, {
             "n": 0, "fail": 0, "ttft": [], "usage_out": 0, "gen_seconds": 0.0,
-            "codes": {},
+            "codes": {}, "last_ts": None,
         })
         item["n"] += 1
+        if item["last_ts"] is None or parsed["ts"] > item["last_ts"]:
+            item["last_ts"] = parsed["ts"]
         if not _access_ok(parsed):
             item["fail"] += 1
             code = (parsed.get("final_error")
@@ -531,6 +526,7 @@ def load_supply_stats(rows, *, now: datetime | None = None,
             "tps": (item["usage_out"] / item["gen_seconds"]
                     if item["gen_seconds"] > 0 else None),
             "codes": item["codes"],
+            "last_ts": item["last_ts"],
         }
     return out
 
@@ -599,18 +595,13 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
                      forbidden_reference_token: str | None = None) -> list[str]:
     """渲染供给段：只列被 route 引用、且窗口内有请求的供给。
 
-    标题行 = ``supply health (last 30min · ttft=p50 首token · tps=输出tok/s)``。
-    标题只留窗口与图例——计数项（cooldown/degraded/overrides）已按使用者要求移除：
-    cooldown 与 degraded 在表内分别以 `cool` 行和 `fail` 行呈现，重复列出只会
-    产生「数字与行数是否一致」的额外心智负担。
+    标题行 = ``supply health (30min): {total}  ({ok} ok · {warn} warn)``，
+    与活跃 session 段同风格的计数行；计数段只列 >0 的项，全 0 时省略括号。
+    ``ok`` 含 ``low``（样本不足不是故障），``warn`` 含 ``cool``/``fail``/``flaky``。
 
-    行格式：``<id>  <state>  <ok%>  <n>  <ttft>  <tps>  [<失败码>]``
+    行格式：``<id> <state> n=<n>  fail=<F>  HH:MM   ttft=<t>   tps=<p>  [<失败码>]``
+    （``truncated`` 图例已随 legend 移除，参数保留供调用方/测试兼容。）
     """
-    legend = [f"last {SUPPLY_WINDOW_MINUTES}min"]
-    if truncated:
-        legend.append("tail")
-    legend += ["ttft=p50 首token", "tps=输出tok/s"]
-    header = "supply health (" + " · ".join(legend) + ")"
     referenced: list[str] = []
     seen: set[str] = set()
     for supply in cfg.get("supplies", []):
@@ -622,12 +613,13 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
             referenced.append(sid)
 
     if log_missing:
-        return [header, "  无数据（日志文件缺失）"]
+        return [f"supply health ({SUPPLY_WINDOW_MINUTES}min): 0",
+                "  无数据（日志文件缺失）"]
 
     window_total = sum(stat["n"] for stat in stats.values())
-    lines = [header]
     state_order = {"cool": 0, "fail": 1, "flaky": 2, "ok": 3, "low": 4}
     rendered: list[tuple[int, int, str]] = []
+    state_counts = {"ok": 0, "warn": 0}
     for sid in referenced:
         if forbidden_reference_token is not None and sid == forbidden_reference_token:
             raise StatusReferenceConflict("visible supply identity conflicts with admin token")
@@ -653,13 +645,32 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
             code = _top_code(stat["codes"]) if stat else ""
         else:
             code = ""
-        ok_pct = "-" if (stat is None or state == "low" or state == "idle") else f"{stat['ok_pct']:.0f}%"
+        if state in ("ok", "low"):
+            state_counts["ok"] += 1
+        else:
+            state_counts["warn"] += 1
         n = stat["n"] if stat else 0
+        fail_n = stat["fail"] if stat else 0
+        last_ts = stat.get("last_ts") if stat else None
+        ts_str = last_ts.strftime("%H:%M") if last_ts else "--:--"
         ttft = _fmt_ttft(stat["ttft_ms"] if stat else None)
         tps = _fmt_tps(stat["tps"] if stat else None)
         rendered.append((state_order[state], -n,
-                         f"  {_pad(sid, 26)} {_pad(state_text, 8)} {ok_pct:>4} {n:>5} "
-                         f"{ttft:>7} {tps:>5}  {code}".rstrip()))
+                         f"  {_pad(sid, 26)} {_pad(state_text, 4)} n={n}"
+                         f"  fail={fail_n}  {ts_str}   ttft={ttft}   tps={tps}"
+                         + (f"  {code}" if code else "")))
+
+    # 标题：总数 = 实际渲染行数；计数段只列 >0 的项（对齐 active sessions）
+    header = f"supply health ({SUPPLY_WINDOW_MINUTES}min): {len(rendered)}"
+    summary_parts = []
+    if state_counts["ok"]:
+        summary_parts.append(f"{state_counts['ok']} ok")
+    if state_counts["warn"]:
+        summary_parts.append(f"{state_counts['warn']} warn")
+    if summary_parts:
+        header += "  (" + " · ".join(summary_parts) + ")"
+
+    lines = [header]
     for _, _, line in sorted(rendered):
         lines.append(line)
     if not rendered and referenced:
@@ -676,10 +687,11 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
                             forbidden_reference_token: str | None = None) -> list[str]:
     """渲染活跃 session 段（header + 每 session 一行 + FAIL err 续行）。
 
-    行格式：`[name · ]sid8  state n=N fail=F [fo=K] [client]  HH:MM status  route tier/supply(pct%) ...`
+    行格式：`[name · ]sid8  state n=N fail=F [fo=K]  HH:MM   [client, route]  tier/supply(pct%) ...`
     session_names 为本机会话记录派生的 {sessionId: name}（CC 注册表 + Codex rollout），命中时
     行首附 name；id 列宽随内容动态放宽（≥8），命名行与未命名行各自对齐。
-    链路为窗口内 (tier, supply) 分布按次数降序；route 取窗口内主 route。
+    链路为窗口内 (tier, supply) 分布按次数降序；route 取窗口内主 route，
+    与 client token 合并进同一个方括号；`last_status` 仅在非 200 时行尾输出。
     排序：FAIL → warn → ok，同档按最近请求时间倒序。
     """
     sessions = result["sessions"]
@@ -739,10 +751,6 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
     names = session_names or {}
     id_strs = [session_display_id(names, sid) for sid, _, _ in shown]
     id_w = max([8] + [display_width(s) for s in id_strs])
-    # name 标注存在的语义提示只在段标题说一次（name 取自本机会话记录——CC 注册表
-    # 与 Codex rollout 派生名——可能滞后于 30min 窗口内的历史请求），不逐行重复。
-    if any(match_session_name(names, sid) for sid, _, _ in shown):
-        header += "  （name 取自本机会话记录）"
 
     lines = [header]
 
@@ -759,42 +767,45 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
             main_route = agg["last_route"]
         route_part = main_route
 
-        # client 标注：窗口内主 token（cc=ClaudeCode / codex=Codex），多 token 并列
-        toks_part = ""
+        # tags：client token（cc=ClaudeCode / codex=Codex，按次数降序）+
+        # 主 route，合进同一个方括号（2026-11-30：route 不再单独成列）
         toks_sorted = []
         if agg.get("tokens"):
             toks_sorted = sorted(agg.get("tokens", {}).items(), key=lambda kv: -kv[1])
-            toks_part = "  [" + ",".join(t for t, _ in toks_sorted) + "]"
+        tags = [t for t, _ in toks_sorted]
+        if route_part:
+            tags.append(route_part)
+        tags_seg = "   [" + ", ".join(tags) + "]" if tags else ""
 
         if forbidden_reference_token is not None:
             display_sid = (sid or "")[:8]
             display_name = match_session_name(names, sid)
-            visible_tokens = (t for t, _ in toks_sorted)
             if (display_sid == forbidden_reference_token or
                     display_name == forbidden_reference_token or
                     str(route_part) == forbidden_reference_token or
-                    forbidden_reference_token in visible_tokens):
+                    forbidden_reference_token in (t for t, _ in toks_sorted)):
                 raise StatusReferenceConflict("visible session identity conflicts with admin token")
             if not agg["builtin_only"] and any(
-                    _short_supply(supply) == forbidden_reference_token
+                    supply == forbidden_reference_token
                     for (_, supply) in agg["chains"]):
                 raise StatusReferenceConflict("visible session identity conflicts with admin token")
 
         if agg["builtin_only"]:
             line = (f"  {_pad(id_str, id_w)}  {_pad(state, 4)} n=0 fail=0"
-                    f"{toks_part}  {ts_str} 200"
-                    f"  {route_part}（仅 $route)")
+                    f"{tags_seg}  {ts_str} 200（仅 $route)")
         else:
-            # 窗口内链路分布：tier/supply(pct%)，按次数降序
+            # 窗口内链路分布：tier/supply(pct%)，按次数降序；链路间两个空格
             chains = sorted(agg["chains"].items(), key=lambda kv: -kv[1])
             chain_parts = []
             for (tier, supply), cnt in chains:
                 pct = round(cnt / agg["n"] * 100) if agg["n"] else 0
-                chain_parts.append(f"{tier}/{_short_supply(supply)}({pct}%)")
+                chain_parts.append(f"{tier}/{supply}({pct}%)")
+            # 200 是绝大多数、属噪声；非 200 是 FAIL 证据，留在行尾
+            status_part = f"  {agg['last_status']}" if agg["last_status"] != "200" else ""
             line = (f"  {_pad(id_str, id_w)}  {_pad(state, 4)}"
-                    f" n={agg['n']} fail={agg['fail']}{fo_part}{toks_part}"
-                    f"  {ts_str} {agg['last_status']}"
-                    f"  {route_part} {' '.join(chain_parts)}")
+                    f" n={agg['n']} fail={agg['fail']}{fo_part}"
+                    f"  {ts_str}{tags_seg}"
+                    f"  {'  '.join(chain_parts)}{status_part}")
         lines.append(line.rstrip())
 
         # FAIL err 续行
@@ -960,7 +971,7 @@ def _format_status_header(port: int, pid: int, started: int | None = None) -> st
             uptime = (f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}" if days else
                       f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else
                       f"{minutes:02d}:{seconds:02d}")
-            header += f"  up {uptime}  (started {time.strftime('%b %d %H:%M', time.localtime(started))})"
+            header += f"  up {uptime}  (started {time.strftime('%m-%d %H:%M', time.localtime(started))})"
     return header
 
 

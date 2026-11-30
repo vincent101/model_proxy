@@ -125,7 +125,7 @@ class VisibleStatusIdentityTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(out, '')
         self.assertIn('status_sensitive_conflict', err)
-        self.assertIn('  0 sonnet/s1', baseline)
+        self.assertIn('[cc, 0]  sonnet/s1', baseline)
 
     def test_unselected_session_route_and_response_route_do_not_block(self):
         data = {'supplies': [], 'routes': [{'id': '0'}], 'strategies': [], 'cooldown': {}}
@@ -133,8 +133,8 @@ class VisibleStatusIdentityTests(unittest.TestCase):
         sessions = {'sessions': {'session1': one}, 'truncated': False, 'log_missing': False}
         rc, out, err, _ = self.run_status(data=data, sessions=sessions)
         self.assertEqual(rc, 0, err)
-        self.assertIn('  r1 sonnet/s1', out)
-        self.assertNotIn('  0 sonnet/s1', out)
+        self.assertIn('[cc, r1]  sonnet/s1', out)
+        self.assertNotIn('[cc, 0]  sonnet/s1', out)
 
     def test_undisplayed_twenty_first_session_does_not_block(self):
         now = datetime.now()
@@ -147,9 +147,14 @@ class VisibleStatusIdentityTests(unittest.TestCase):
         self.assertIn('另有 1 个 session', out)
         self.assertNotIn('[0]', out)
 
-    def test_visible_shortened_supply_and_session_name_still_fail_closed(self):
+    def test_visible_full_supply_and_session_name_still_fail_closed(self):
+        """展示完整 supply id 后，守卫也比原值：'0-sankuai' 不含身份 '0' 不拦截。"""
         sessions = {'sessions': {'session1': session(supply='0-sankuai')},
                     'truncated': False, 'log_missing': False}
+        rc, out, err, baseline = self.run_status(sessions=sessions)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('sonnet/0-sankuai', out)
+        sessions['sessions']['session1'] = session(supply='0')
         rc, out, err, baseline = self.run_status(sessions=sessions)
         self.assertEqual(rc, 1)
         self.assertEqual(out, '')
@@ -167,7 +172,7 @@ class VisibleStatusIdentityTests(unittest.TestCase):
                     'truncated': False, 'log_missing': False}
         rc, out, err, _ = self.run_status(token='cc', sessions=sessions)
         self.assertEqual(rc, 0, err)
-        self.assertIn('[cc,codex]', out)
+        self.assertIn('[cc,codex, r1]', out)
         sessions['sessions']['session1'] = session(tokens={'a,b': 1})
         rc, out, err, _ = self.run_status(token='a,b', sessions=sessions)
         self.assertEqual(rc, 1)
