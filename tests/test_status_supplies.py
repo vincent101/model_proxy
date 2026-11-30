@@ -270,11 +270,24 @@ class TestRendering(unittest.TestCase):
                                    truncated=False, log_missing=False,
                                    refs={"s1": ["x"], "s2": ["x"]})
         ok_line = next(l for l in lines if " s1 " in l)
-        self.assertTrue(ok_line.startswith("  " + "s1".ljust(26) + " "), repr(ok_line))
-        self.assertIn("n=97  fail=3  10:24   ttft=1.1s   tps=139", ok_line)
         fail_line = next(l for l in lines if " s2 " in l)
-        self.assertIn("n=10  fail=5  10:20   ttft=-   tps=-", fail_line)
-        self.assertIn("  http 500×5", fail_line)
+        self.assertTrue(ok_line.startswith("  " + "s1".ljust(26) + " "), repr(ok_line))
+        # 逐列对齐（本次修复的核心）：数值列右对齐，故右边缘一致、起始列可能不同。
+        # 行宽短的含空失败码列传完后即被 rstrip。
+        self.assertEqual(
+            ok_line,
+            "  s1                          ok    n=97  fail=3  10:24  ttft=1.1s  tps=139")
+        self.assertEqual(
+            fail_line,
+            "  s2                          fail  n=10  fail=5  10:20     ttft=-    tps=-  http 500×5")
+        # 右对齐的语义断言：两行的 n/fail 起始列相同（同位数列），ttft/tps 右边缘相同。
+        self.assertEqual(ok_line.index("n="), fail_line.index("n="))
+        self.assertEqual(ok_line.index("fail="), fail_line.index("fail="))
+        # 单元格内容长度："ttft=1.1s"/9 vs "ttft=-"/6；"tps=139"/7 vs "tps=-"/5
+        self.assertEqual(ok_line.index("ttft=") + len("ttft=1.1s"),
+                         fail_line.index("ttft=") + len("ttft=-"))
+        self.assertEqual(ok_line.index("tps=") + len("tps=139"),
+                         fail_line.index("tps=") + len("tps=-"))
 
     def test_row_without_last_ts_uses_placeholder(self):
         """无 last_ts 时时间列渲染 --:--。"""

@@ -2,6 +2,23 @@
 
 ## 未发布
 
+### status 两段改为按列对齐
+
+供给表与活跃 session 表此前用固定空格拼接，`n=`、`fail=`、`ttft=` 等字段
+宽度随数值位数变化，某一行的 n 是 3 位、另一行是 5 位时，后面的列全部错位。
+
+改为统一走 `_render_rows()`：先按列求 `display_width` 最大值（支持 CJK 宽度），
+左对齐列补尾空格、右对齐列补头空格，再以固定 2 空格连接；行尾 rstrip 去掉
+末列填充。分配：
+
+- 供给表：id / state / 时间 / 失败码左对齐，`n=` / `fail=` / `ttft=` / `tps=` 右对齐，
+  id 保底 26 列、state 保底 4 列。
+- 活跃 session：id / state / 时间 / `[tags]` / 链路左对齐，`n=` / `fail=` / `fo=` 右对齐，
+  id 保底为本次渲染的最长 id 宽度（≥8）。
+
+`fo=` 仍只在 >0 时显示：无值时该列留空占位，保证其后时间与链路列不错位。
+
+
 ### status 输出改版：供给段与活跃 session 段对齐
 
 **供给段**：标题由 `supply health (last 30min · tail · ttft=p50 首token ·

@@ -56,6 +56,35 @@ def _pad(s: str, width: int) -> str:
     return s + " " * max(0, pad)
 
 
+def _render_rows(rows: list[list[str]], *, left_cols: set[int],
+                 floors: dict[int, int] | None = None,
+                 indent: str = "  ", sep: str = "  ") -> list[str]:
+    """按列对齐渲染二维单元格，返回已缩进的行。
+
+    列宽 = 该列所有单元格的 display_width 最大值（可用 floors 抬下限），
+    ``left_cols`` 内的列左对齐、其余右对齐（数字列右对齐才能让个位对齐）。
+    行首统一 indent，行尾 rstrip（末列填充与空尾列不会产生尾随空格）。
+    行数不等长时按最长行补齐空单元格。
+    """
+    if not rows:
+        return []
+    width_count = max(len(r) for r in rows)
+    floors = floors or {}
+    widths = []
+    for i in range(width_count):
+        natural = max((display_width(r[i]) for r in rows if i < len(r)), default=0)
+        widths.append(max(natural, floors.get(i, 0)))
+    out: list[str] = []
+    for r in rows:
+        cells = []
+        for i in range(width_count):
+            cell = r[i] if i < len(r) else ""
+            gap = widths[i] - display_width(cell)
+            cells.append(cell + " " * gap if i in left_cols else " " * gap + cell)
+        out.append((indent + sep.join(cells)).rstrip())
+    return out
+
+
 def mask_appkey(appkey: str) -> str:
     """脱敏：...尾4，空值 (空)。自 _config_ops.py 迁入，全仓唯一脱敏入口。"""
     return f"...{appkey[-4:]}" if appkey else "(空)"
@@ -656,9 +685,8 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
         ttft = _fmt_ttft(stat["ttft_ms"] if stat else None)
         tps = _fmt_tps(stat["tps"] if stat else None)
         rendered.append((state_order[state], -n,
-                         f"  {_pad(sid, 26)} {_pad(state_text, 4)} n={n}"
-                         f"  fail={fail_n}  {ts_str}   ttft={ttft}   tps={tps}"
-                         + (f"  {code}" if code else "")))
+                         [sid, state_text, f"n={n}", f"fail={fail_n}", ts_str,
+                          f"ttft={ttft}", f"tps={tps}", code]))
 
     # 标题：总数 = 实际渲染行数；计数段只列 >0 的项（对齐 active sessions）
     header = f"supply health ({SUPPLY_WINDOW_MINUTES}min): {len(rendered)}"
@@ -671,8 +699,11 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
         header += "  (" + " · ".join(summary_parts) + ")"
 
     lines = [header]
-    for _, _, line in sorted(rendered):
-        lines.append(line)
+    # 列：id | state | n= | fail= | HH:MM | ttft= | tps= | 失败码
+    # 左对齐 id/state/时间/失败码，数值列右对齐（个位对齐）；id 下限 26 列。
+    lines.extend(_render_rows(
+        [cells for _, _, cells in sorted(rendered, key=lambda r: (r[0], r[1]))],
+        left_cols={0, 1, 4, 7}, floors={0: 26}))
     if not rendered and referenced:
         lines.append(f"  （近 {SUPPLY_WINDOW_MINUTES}min 内被引用的供给均无请求）")
     # 未引用的供给不再列名：它在窗口内没有请求、也没有健康信息可评估，列出来
@@ -753,6 +784,8 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
     id_w = max([8] + [display_width(s) for s in id_strs])
 
     lines = [header]
+    row_cells: list[list[str]] = []
+    err_lines: list[str] = []
 
     for (sid, agg, state), id_str in zip(shown, id_strs):
         fo_part = f" fo={agg['fo']}" if agg["fo"] > 0 else ""
@@ -775,7 +808,8 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
         tags = [t for t, _ in toks_sorted]
         if route_part:
             tags.append(route_part)
-        tags_seg = "   [" + ", ".join(tags) + "]" if tags else ""
+        # 纯内容，不含缩进：列间距由 _render_rows 统一给（2 空格 + 定宽填充）
+        tags_seg = "[" + ", ".join(tags) + "]" if tags else ""
 
         if forbidden_reference_token is not None:
             display_sid = (sid or "")[:8]
@@ -791,8 +825,9 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
                 raise StatusReferenceConflict("visible session identity conflicts with admin token")
 
         if agg["builtin_only"]:
-            line = (f"  {_pad(id_str, id_w)}  {_pad(state, 4)} n=0 fail=0"
-                    f"{tags_seg}  {ts_str} 200（仅 $route)")
+            # 列：id | state | n= | fail= | fo= | HH:MM | [tags] | 尾部说明
+            row_cells.append([id_str, state, "n=0", "fail=0", "", ts_str,
+                              tags_seg, "200（仅 $route)"])
         else:
             # 窗口内链路分布：tier/supply(pct%)，按次数降序；链路间两个空格
             chains = sorted(agg["chains"].items(), key=lambda kv: -kv[1])
@@ -802,16 +837,24 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
                 chain_parts.append(f"{tier}/{supply}({pct}%)")
             # 200 是绝大多数、属噪声；非 200 是 FAIL 证据，留在行尾
             status_part = f"  {agg['last_status']}" if agg["last_status"] != "200" else ""
-            line = (f"  {_pad(id_str, id_w)}  {_pad(state, 4)}"
-                    f" n={agg['n']} fail={agg['fail']}{fo_part}"
-                    f"  {ts_str}{tags_seg}"
-                    f"  {'  '.join(chain_parts)}{status_part}")
-        lines.append(line.rstrip())
+            row_cells.append([id_str, state, f"n={agg['n']}", f"fail={agg['fail']}",
+                              fo_part.strip(), ts_str, tags_seg,
+                              "  ".join(chain_parts) + status_part])
 
-        # FAIL err 续行
+        # FAIL err 续行：与主行同批登记，渲染后紧跟其主行插入
+        err_line = ""
         if state == "FAIL" and agg["last_error"]:
             req_short = agg["last_req_id"][:8]
             err_line = f"            err: {agg['last_error']}  req={req_short}"
+        err_lines.append(err_line)
+
+    # 列：id | state | n= | fail= | fo= | HH:MM | [tags] | 链路/尾部说明
+    # 左对齐 id/state/时间/tags，数值列右对齐；id 与 state 保底宽度沿用原值。
+    for line, err_line in zip(
+            _render_rows(row_cells, left_cols={0, 1, 5, 6, 7}, floors={0: id_w, 1: 4}),
+            err_lines):
+        lines.append(line)
+        if err_line:
             lines.append(err_line)
 
     if len(entries) > max_rows:
