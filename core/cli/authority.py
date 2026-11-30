@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping
 
@@ -33,6 +33,8 @@ from core.discovery import (
     IDENTITY_UNAVAILABLE,
     IDENTITY_VOLUME_CHANGED,
     PreflightError,
+    PathIdentity,
+    PathPreflight,
     _verify_directory,
     collect_root_identity,
     delete_instance_record_if_matches,
@@ -945,6 +947,132 @@ def _bound_listener(listen):
         yield listener
 
 
+def _regular_single_link(identity):
+    # A resolved regular file must match the complete final trace entry.
+    # Trace fields 7/8 are link_count (None for directories) and symlink
+    # target (None for ordinary files); unverifiable identity returns False.
+    return (isinstance(identity, PathIdentity) and identity.exists
+            and not identity.final_was_link and identity.link_count == 1
+            and identity.mode is not None and stat.S_ISREG(identity.mode)
+            and identity.device is not None and identity.inode is not None
+            and identity.ancestor_device == identity.device
+            and identity.ancestor_inode == identity.inode
+            and identity.unresolved == () and bool(identity.trace)
+            and identity.trace[-1] == (identity.canonical, identity.device, identity.inode,
+                                       identity.mode, identity.uid, identity.gid, 1, None))
+
+
+def _same_totals_except_inode(before, after):
+    # Atomic totals replacement may change inode, its ancestor_inode mirror,
+    # and the final trace entry only; all other evidence must remain equal.
+    if not _regular_single_link(before) or not _regular_single_link(after):
+        return False
+    return replace(before, inode=after.inode, ancestor_inode=after.inode,
+                   trace=before.trace[:-1] + (after.trace[-1],)) == after
+
+
+def _created_control_matches(before, after, opened):
+    # A formerly missing control lock may appear only if the opened fd proves
+    # its identity, ownership, and private permissions; otherwise reject it.
+    if (not isinstance(before, PathIdentity) or before.exists
+            or before.final_was_link or not _regular_single_link(after)
+            or opened is None or before.requested != after.requested
+            or before.canonical != after.canonical
+            or before.unresolved != (Path(before.canonical).name,)
+            or before.trace != after.trace[:-1]):
+        return False
+    try:
+        return ((opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid,
+                 opened.st_gid, opened.st_nlink)
+                == (after.device, after.inode, after.mode, after.uid,
+                    after.gid, after.link_count)
+                and opened.st_uid == os.geteuid()
+                and opened.st_mode & 0o077 == 0
+                and opened.st_mode & 0o600 == 0o600)
+    except AttributeError:
+        return False
+
+
+def _retryable_control_change(snapshot, exc):
+    # Retry only a proved totals inode replacement, plus a verified control
+    # lock created in this attempt; False fails closed without retrying.
+    observed = exc.observed_snapshot
+    if (exc.code != "preflight_changed" or exc.release_unknown
+            or type(snapshot) is not PathPreflight or type(observed) is not PathPreflight
+            or snapshot.project_root != observed.project_root):
+        return False
+    before, after = snapshot.as_dict(), observed.as_dict()
+    roles = set(PATH_KEYS) | {"state_dir", "anchor.lock", "control.lock",
+                              "install.json", "active.json", "last_good_paths.json"}
+    if (len(before) != len(snapshot.identities) or len(after) != len(observed.identities)
+            or before.keys() != roles or after.keys() != roles
+            or any(not isinstance(value, PathIdentity) for value in (*before.values(), *after.values()))):
+        return False
+    if (not _same_totals_except_inode(before["totals"], after["totals"])
+            or before["totals"].inode == after["totals"].inode):
+        return False
+    for role in before:
+        if role == "totals":
+            continue
+        if role == "control.lock" and exc.created:
+            if not _created_control_matches(before[role], after[role], exc.opened_identity):
+                return False
+        elif before[role] != after[role]:
+            return False
+    return True
+
+
+def _control_baseline_matches(baseline, snapshot):
+    # Across retries, only the totals inode and its mirrored trace may vary;
+    # anything else fails closed (False prevents the next acquisition).
+    if type(snapshot) is not PathPreflight or baseline.project_root != snapshot.project_root:
+        return False
+    before, after = baseline.as_dict(), snapshot.as_dict()
+    roles = set(PATH_KEYS) | {"state_dir", "anchor.lock", "control.lock",
+                              "install.json", "active.json", "last_good_paths.json"}
+    if (len(before) != len(baseline.identities) or len(after) != len(snapshot.identities)
+            or before.keys() != roles or after.keys() != roles
+            or any(not isinstance(value, PathIdentity) for value in (*before.values(), *after.values()))):
+        return False
+    return (all(before[role] == after[role] for role in before if role != "totals")
+            and _same_totals_except_inode(before["totals"], after["totals"]))
+
+
+def _acquire_control_lock(project, paths, state, config, recovery, snapshot,
+                          business_baseline, runtime_baseline):
+    baseline = snapshot
+    created_any = False
+    for attempt in range(4):
+        if attempt:
+            snapshot = inspect_runtime_identities(project, paths)
+            if config is not None and not recovery:
+                business = _capture_business(config)
+                runtime = _capture(project / "config" / "runtime_paths.json", private=False)
+                if business != business_baseline:
+                    raise PreflightError("config_changed", "Business configuration changed")
+                if runtime != runtime_baseline:
+                    raise PreflightError("runtime_changed", "Runtime configuration changed")
+                _check_input_conflicts(snapshot, (config, project / "config" / "runtime_paths.json"))
+            _read_retry(lambda: verify_record_directory(state))
+            if not _control_baseline_matches(baseline, snapshot):
+                raise LockError("preflight_changed")
+        try:
+            held = acquire_lock(snapshot, "control.lock", create=True,
+                                access_verifier=verify_local_access)
+        except LockError as exc:
+            if attempt == 3 or not _retryable_control_change(snapshot, exc):
+                raise
+            if exc.created:
+                created_any = True
+                baseline = replace(baseline, identities=tuple(
+                    (role, exc.observed_snapshot.as_dict()[role] if role == "control.lock" else identity)
+                    for role, identity in baseline.identities))
+            time.sleep(0.01)
+            continue
+        created_any = created_any or not snapshot.as_dict()["control.lock"].exists
+        return held, created_any
+
+
 @contextlib.contextmanager
 def locked_observation(root: str | os.PathLike[str],
                        runtime_paths: Mapping[str, str],
@@ -965,16 +1093,18 @@ def locked_observation(root: str | os.PathLike[str],
         project = Path(root)
         if not project.is_absolute() or project != project.resolve(strict=True):
             raise PreflightError("invalid_root", "Installation root is not canonical")
+        runtime_paths = dict(runtime_paths)
         snapshot = inspect_runtime_identities(project, runtime_paths)
         state = project / ".runtime"
         config = None if config_path is None else os.fspath(config_path)
+        business_baseline = runtime_baseline = None
         if config is not None:
             if not isinstance(config, str) or not os.path.isabs(config):
                 raise PreflightError("config_unverified", "Configuration path is not absolute")
             if not recovery:
-                _capture_business(config)
+                business_baseline = _capture_business(config)
                 runtime = project / "config" / "runtime_paths.json"
-                _capture(runtime, private=False)
+                runtime_baseline = _capture(runtime, private=False)
                 _check_input_conflicts(snapshot, (config, runtime))
         if recovery and not snapshot.as_dict()["state_dir"].exists:
             raise PreflightError("records_inconsistent", "Recovery records unavailable")
@@ -985,9 +1115,12 @@ def locked_observation(root: str | os.PathLike[str],
             if config is not None and not recovery:
                 _check_input_conflicts(snapshot, (config, runtime))
         _read_retry(lambda: verify_record_directory(state))
-        with acquire_lock(snapshot, "control.lock", create=True,
-                          access_verifier=verify_local_access) as held:
+        held, created_any = _acquire_control_lock(
+            project, runtime_paths, state, config, recovery, snapshot,
+            business_baseline, runtime_baseline)
+        with held:
             observation = InstallationObservation(project, runtime_paths, held, config)
+            observation._control_created_any = created_any
             observation._check()
             yield observation
             observation._check()

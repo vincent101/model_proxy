@@ -17,9 +17,10 @@ if (Path(__file__).resolve().parents[1] != PROJECT or PROJECT.parent != ROOT
         or not Path(os.environ.get('HOME', '/invalid')).resolve().is_relative_to(ROOT)):
     raise RuntimeError('isolated project and fake HOME required')
 
-from core import server
+from core import platform_lock as lock_module, server
 from core.config_snapshot import ConfigSnapshotError, read_mac_business_config
-from core.discovery import PreflightError
+from core.discovery import PreflightError, inspect_runtime_identities
+from core.platform_lock import LockError, acquire_lock
 from core.mac_config_path import MacConfigError
 
 
@@ -188,6 +189,86 @@ class ServerMacSnapshots(unittest.TestCase):
             self.assertEqual(store._config['generation'], 'B')
         finally:
             os.chdir(old_cwd)
+
+    def test_real_lock_snapshot_is_locked_post_preflight(self):
+        state = self.root / '.runtime'
+        state.mkdir(mode=0o700)
+        paths = {key: self.root / ('fake-' + key) for key in server.PATH_KEYS}
+        initial = inspect_runtime_identities(self.root, paths)
+        original_fresh = lock_module._fresh
+        observed = []
+
+        def record_fresh(snapshot):
+            result = original_fresh(snapshot)
+            observed.append(result)
+            return result
+
+        with patch.object(lock_module, '_fresh', side_effect=record_fresh):
+            with acquire_lock(initial, 'anchor.lock', create=True,
+                              access_verifier=lambda path, kind: True) as held:
+                self.assertEqual(len(observed), 2)
+                self.assertEqual(observed[0], initial)
+                self.assertIs(held.snapshot, observed[1])
+                self.assertNotEqual(held.snapshot, initial)
+                self.assertFalse(initial.as_dict()['anchor.lock'].exists)
+                self.assertTrue(held.snapshot.as_dict()['anchor.lock'].exists)
+
+    def test_main_lock_chain_is_single_attempt_and_preserves_snapshots(self):
+        state = SimpleNamespace(canonical=str(self.root), exists=True)
+        install = SimpleNamespace(exists=True)
+        initial = SimpleNamespace(as_dict=lambda: {'state_dir': state, 'install.json': install})
+        anchor_snapshot, legacy_snapshot = object(), object()
+        class Held:
+            def __init__(self, snapshot): self.snapshot = snapshot
+            def __enter__(self): return self
+            def __exit__(self, *args): return None
+        anchor, legacy = Held(anchor_snapshot), Held(legacy_snapshot)
+        paths = {key: str(self.root / key) for key in server.PATH_KEYS}
+        listen = {'host': '127.0.0.1', 'port': 0}
+        for failure in (None, 'anchor', 'lock', 'verify'):
+            with self.subTest(failure=failure):
+                diagnostic = io.StringIO()
+                def acquire(snapshot, role, **kwargs):
+                    if (failure == 'anchor' and role == 'anchor.lock') or role == failure:
+                        raise LockError('preflight_changed')
+                    if role == 'anchor.lock':
+                        self.assertIs(snapshot, initial)
+                        return anchor
+                    self.assertEqual(role, 'lock')
+                    self.assertIs(snapshot, anchor_snapshot)
+                    self.assertIs(kwargs['anchor'], anchor)
+                    return legacy
+                def inspect(*args):
+                    inspect.calls += 1
+                    return initial if inspect.calls <= 2 else (object() if failure == 'verify' else legacy_snapshot)
+                inspect.calls = 0
+                with patch.object(server, '_business_path', return_value=self.target), \
+                     patch.object(server, '_mac_private_config_snapshot', return_value=None), \
+                     patch.object(server, 'resolve_listen', return_value=listen), \
+                     patch.object(server, 'resolve_runtime_paths', return_value=paths), \
+                     patch.object(server, '_check_config_targets'), \
+                     patch.object(server, 'inspect_runtime_identities', side_effect=inspect) as inspect_mock, \
+                     patch.object(server, 'verify_record_directory'), \
+                     patch.object(server, '_check_legacy_observations', return_value={key: None for key in server.PATH_KEYS}), \
+                     patch.object(server, 'read_instance_set', return_value={'active': {}}), \
+                     patch.object(server, 'acquire_lock', side_effect=acquire) as acquire_call, \
+                     patch.object(server, 'verify_held_instance_locks'), \
+                     patch.object(server, '_run_server') as run, \
+                     redirect_stderr(diagnostic):
+                    if failure is None:
+                        try:
+                            server.main()
+                        except SystemExit:
+                            self.fail(diagnostic.getvalue())
+                        run.assert_called_once()
+                        self.assertIs(run.call_args.args[2], anchor)
+                        self.assertIs(run.call_args.args[3], legacy)
+                        self.assertIs(inspect_mock.call_args_list[-1].args[0], server._PACKAGE_DIR)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            server.main()
+                        run.assert_not_called()
+                    self.assertEqual(acquire_call.call_count, 1 if failure == 'anchor' else 2)
 
     def test_guard_failure_prevents_binding(self):
         path, store, listen, legacy, guard = self.guard()

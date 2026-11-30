@@ -108,6 +108,15 @@ class WindowsCoreMockStartupTests(unittest.TestCase):
         if not self.legacy.closed: self.legacy.close()
         if not self.anchor.closed: self.anchor.close()
 
+    def test_parent_child_lock_snapshots_remain_the_verification_baseline(self):
+        self.assertEqual(self.legacy.snapshot, discovery.inspect_runtime_identities(self.ROOT, self.paths))
+        self.assertEqual(self.anchor.snapshot.as_dict()['anchor.lock'],
+                         self.legacy.snapshot.as_dict()['anchor.lock'])
+        discovery.verify_held_instance_locks(self.anchor, self.legacy)
+        stale = discovery.inspect_runtime_identities(self.ROOT, self.paths)
+        self.assertEqual(stale, self.legacy.snapshot)
+        self.assertIs(self.legacy._parent, self.anchor)
+
     def test_startup_replace_error_keeps_observed_recovery_and_never_rolls_back(self):
         self.fs.fail_code = 1175
         self.fs.fail_only_replace = True

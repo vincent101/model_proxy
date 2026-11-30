@@ -29,6 +29,7 @@ from core.discovery import (IDENTITY_LEGACY_SAME_BOOT, IDENTITY_SAME, _record_sc
                             lock_identity_requires_same_boot, verify_fixed_state_directory,
                             PreflightError)
 from core.listen_config import resolve_listen, ListenConfigError
+from core.platform_lock import LockError
 from core.runtime_paths import PATH_KEYS, read_runtime_paths, RuntimePathsError
 
 
@@ -415,6 +416,15 @@ class MacControl:
             code = getattr(exc, 'code', None)
             suffix = f' ({code})' if isinstance(code, str) and code in safe_codes else ''
             print(f'Error: {command}: identity or configuration unavailable{suffix}; outcome may be unknown.', file=self.err)
+        except LockError as exc:
+            codes = {'preflight_changed', 'preflight_failed', 'identity_changed',
+                     'identity_unknown', 'lock_conflict', 'access_unverified',
+                     'lock_order', 'lock_missing', 'lock_open_failed',
+                     'lock_unavailable', 'unlock_failed', 'release_unknown',
+                     'lock_release_unknown'}
+            code = exc.code
+            suffix = f' ({code})' if isinstance(code, str) and code in codes else ''
+            print(f'Error: {command}: control failed or state unknown{suffix}.', file=self.err)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             # Never print exception contents: they may contain a credential/path.
             print(f'Error: {command}: control failed or state unknown.', file=self.err)

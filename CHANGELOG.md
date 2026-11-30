@@ -2,6 +2,47 @@
 
 ## 未发布
 
+### 修复 restart 因取锁前置与账本改写竞态而偶发失败
+
+**现象**：`restart` 在有流量时约 1%~1.5% 概率报
+`Error: restart: control failed or state unknown.`，重试一次即成功。
+
+**根因**：服务端每处理一笔请求就原子重写 `.runtime/model_proxy_totals.json`。
+`core/platform_lock.py` 取锁前与锁内各做一次 `_fresh()` 全角色比对，
+`totals` 恰在窗口内被替换即 `raise LockError("preflight_changed")`。
+该异常继承 `RuntimeError`，落到 CLI 通用分支，错误码被吞成通用文案。
+
+**改法**：
+- `core/platform_lock.py`：`LockError` 增加 `observed_snapshot` /
+  `opened_identity` 内部失败证据（不进 `str()`）；POSIX 获取失败后的
+  解锁/关闭异常不再静默吞掉，改报 `lock_release_unknown`——否则调用方会
+  以「锁已释放」为前提继续。`acquire_lock()` 仍是单次严格校验，不内部重试。
+  配套三条 fail-closed 收紧：
+  1. 关闭结果未知的 FD 记入 `_release_unknown_fds` 且**永不重关**（可能已被
+     复用），并置 `_posix_release_unknown` 冻结本进程后续 POSIX 取锁；
+  2. 子锁释放未知时**保留**父锁 `_pending_children`，使父锁 `close()` 报
+     `lock_order`，不假装父子两把锁都已释放；
+  3. 取锁成功返回前**复检**冻结标志，堵住「verifier 重入触发 release-unknown、
+     异常被回调吞掉、外层仍成功返回」的绕过路径；清理期中断
+     （`KeyboardInterrupt`/`SystemExit`/`GeneratorExit`）仍优先原样传播，
+     但冻结先置位。
+- `core/cli/authority.py`：仅在 `locked_observation()` 取 `control.lock`
+  处做有条件有界重试（4 次尝试、10ms 间隔、末轮原样抛当轮真实错误）。
+  仅当证据证明「除 `totals` leaf inode 外其余角色完全一致」时才重试；
+  每轮重做完整前置，配置跨轮变化立即失败。
+- `core/cli/control.py`：新增独立 `except LockError`，白名单透出错误码，
+  输出形如 `control failed or state unknown (preflight_changed)`。
+
+**边界**：锁、记录、目录、路径、保护元数据变化不纳入重试；
+`lock_conflict` 等不可重试码立即失败。持续变化的账本仍会以有界失败告终，
+不会因扩大重试次数而掩盖真实篡改。
+
+**验证**：假项目 + 线程高频原子替换 `totals` 的确定性压测，
+替换间隔 50/100/200ms 时基线失败率 21.7% / 11.7% / 5.0% → 修复后均为 0；
+替换间隔 3ms（持续变化）时两者均 100% 失败（有界，符合契约）；
+替换非账本角色 `lock` 时两者失败率一致（正确地不重试）。
+
+
 ### 修复 restart 因统计账本原子替换而偶发失败
 
 **现象**：`restart` 约 2% 概率报
