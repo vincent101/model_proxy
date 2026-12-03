@@ -197,8 +197,15 @@ def _validate_restart_business_config(snapshot):
         validator = object.__new__(validator_type)
         validator._config = config
         validator._validate_config()
-    except Exception:
+    except Exception as exc:
         # Validation errors may contain tokens, ids, paths, or header contents.
+        # Only the ConfigFieldError path is a fixed, value-free identifier; let it
+        # through so the operator learns which field is wrong. Everything else
+        # stays a generic failure.
+        from core.server import ConfigFieldError
+        if isinstance(exc, ConfigFieldError):
+            raise PreflightError("config_unverified", "Business configuration invalid",
+                                 detail=f"invalid field: {exc.path}") from None
         raise PreflightError("config_unverified", "Business configuration invalid") from None
 
 

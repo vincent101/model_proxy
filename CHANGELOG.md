@@ -2,6 +2,27 @@
 
 ## 未发布
 
+### cooldown_seconds 支持符号值 "tomorrow"
+
+**问题**：额度类错误（`run_out_limit`）的额度按自然日重置，但冷却只能配固定秒数。
+配 6h 时冷却在 16:00 就到期，而额度要到次日 00:00 才恢复——中间的 8 小时里，
+每次调度到该供给都会撞一次额度错误并重新冷却 6h。
+
+**改法**：
+- `cooldown_seconds` 新增符号值 `"tomorrow"`：冷却到**次日 00:01（CST）**，含 1 分钟
+  缓冲避开重置瞬间。换算在 `resolve_cooldown_seconds` 内部完成，数据流仍是 int 秒，
+  `CooldownStore` 与全部冷却调用点无需改动。
+- 时区与 `_cst_now()` 同源（账本/日志一致），不做本地时区推断。
+- **校验从「静默跳过」改为「拒绝加载」**：`cooldown_seconds` 既非正整数也非
+  `"tomorrow"` 时整份配置被拒，运行中的服务继续用上一份配置（`config.reload.rejected`）。
+  跳过该 rule 等于让 errorcode 永不冷却，故障供给被反复选中，比拒绝加载更难发现。
+- 新异常 `ConfigFieldError` 只携带安全字段路径（`top.cooldown_rules[N].cooldown_seconds`），
+  不含配置值。
+
+**兼容性**：既有正整数配置行为不变。曾有非法 `cooldown_seconds` 的配置此前被静默跳过，
+现在会加载失败——这是有意的行为收紧。
+
+
 ### 入站凭证改为强制复合 `<admin_token>-<client_token>`
 
 **问题**：代理主路径的 `client_token` 只是路由查表键，无密钥校验语义。

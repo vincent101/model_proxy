@@ -729,6 +729,13 @@ _CONTROL_PATH_PREFIX = "/model_proxy"
 _UPSTREAM_TIMEOUT_DEFAULT = 1800
 
 
+# cooldown_seconds 的符号值：冷却到「次日 00:01（CST）」。
+# 用于额度类错误——额度按自然日重置，固定秒数（如 6h）会在重置前提前到期，
+# 导致同一供给被反复撞到并重新冷却。
+TOMORROW = "tomorrow"
+_TOMORROW_OFFSET_MINUTES = 1
+
+
 # ---------------------------------------------------------------------------
 # reasoning 语法偏好存储（取代旧 _THINKING_FMT_CACHE / _get/_set_thinking_fmt）。
 # 记录"某 target_model 应该用哪种语法变体"的运行时学习结果（由 400 拒绝重试驱动）。
@@ -837,6 +844,14 @@ def _runtime_paths_marker():
 def _verify_business_snapshot(snapshot):
     if _mac_business_enabled():
         verify_mac_business_config(snapshot)
+
+
+class ConfigFieldError(ValueError):
+    """配置字段值非法；只携带安全的字段路径，不含值（值可能含凭据）。"""
+
+    def __init__(self, path: str):
+        super().__init__(path)
+        self.path = path
 
 
 class ConfigStore:
@@ -1129,9 +1144,12 @@ class ConfigStore:
                                 "element %r (must be int or non-empty string), skipped",
                                 ctx, i, c)
             cs_val = rule.get("cooldown_seconds")
-            if not isinstance(cs_val, int) or cs_val <= 0:
-                log.warning("config.validate: %s cooldown_rules[%d] cooldown_seconds missing/invalid, skipped",
-                            ctx, i)
+            # 正整数，或符号值 "tomorrow"。非法值拒绝加载（旧配置继续生效），
+            # 因为静默跳过该 rule 等于「这个 errorcode 永不冷却」——故障供给会被
+            # 反复选中，比启动失败更难发现。
+            if not (isinstance(cs_val, int) and not isinstance(cs_val, bool) and cs_val > 0) \
+                    and cs_val != TOMORROW:
+                raise ConfigFieldError(f"{ctx}.cooldown_rules[{i}].cooldown_seconds")
 
     def _validate_body_error_rules(self, rules: list) -> None:
         """校验 body_error_rules 格式（容错：非法 rule 跳过 + log warning，不阻断加载，
@@ -1258,15 +1276,30 @@ class CooldownStore:
 # ---------------------------------------------------------------------------
 
 
-def resolve_cooldown_seconds(errorcode, cs: "ConfigStore") -> int | None:
-    """按 errorcode 查顶层 cooldown_rules，首条命中返回 cooldown_seconds，未命中返回 None。
+def _seconds_until_tomorrow(now: datetime | None = None) -> int:
+    """距「次日 00:01 CST」的秒数（至少 1）。
 
-    errorcode: int(HTTP 状态码) 或 "URLError" 字符串。
+    +1 分钟缓冲避开 00:00:00 额度重置瞬间的边界竞争；时区与
+    ``_cst_now()`` 一致（账本/日志同源）。
+    """
+    now = now or _cst_now()
+    target = (now + timedelta(days=1)).replace(
+        hour=0, minute=_TOMORROW_OFFSET_MINUTES, second=0, microsecond=0)
+    return max(1, int((target - now).total_seconds()))
+
+
+def resolve_cooldown_seconds(errorcode, cs: "ConfigStore") -> int | None:
+    """按 errorcode 查顶层 cooldown_rules，首条命中返回冷却秒数，未命中返回 None。
+
+    errorcode: int(HTTP 状态码) 或 "URLError" 等虚拟字符串。
     无 supply 级覆盖，所有 supply 共用顶层策略组。
+    ``cooldown_seconds`` 支持符号值 ``"tomorrow"``（换算为距次日 00:01 的秒数）；
+    非法值在加载期即被拒绝（见 ``_validate_cooldown_rules``），此处不再兜底。
     """
     for rule in cs.get_cooldown_rules():
         if errorcode in rule.get("errorcode", []):
-            return int(rule["cooldown_seconds"])
+            value = rule["cooldown_seconds"]
+            return _seconds_until_tomorrow() if value == TOMORROW else int(value)
     return None
 
 

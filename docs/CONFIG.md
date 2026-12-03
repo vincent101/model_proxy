@@ -390,13 +390,28 @@ ls ~/.config/mcopilot-cli/.config.yaml
 ```json
 {
   "cooldown_rules": [
+    {"errorcode": ["run_out_limit"], "cooldown_seconds": "tomorrow"},
     {"errorcode": [429, 503], "cooldown_seconds": 60},
     {"errorcode": ["URLError"], "cooldown_seconds": 60}
   ]
 }
 ```
 
-`errorcode` 为非空数组（HTTP 状态码或非空字符串），`cooldown_seconds` 为正整数；按顺序首条匹配，空数组不是兜底。正文错误须先由 `body_error_rules` 识别，其错误码也须匹配冷却规则才能触发相应冷却和切换。**正文识别对 `200` 正常响应与上游非 2xx 错误体同样生效**：非 2xx 命中规则时优先按规则里的虚拟 `errorcode` 取冷却时长，未命中才回落 HTTP 状态码——例如把「模型未在账号目录」这类确定性错误配成 6 小时冷却，避免按 400 的 5 秒冷却反复重试同一坏供给。实际切换还取决于 route 的 `failover` 和可用供给。供给级 `cooldown_seconds` 和旧顶层 `default_cooldown_seconds` 不参与当前规则。
+`errorcode` 为非空数组（HTTP 状态码或非空字符串），按顺序首条匹配，空数组不是兜底。
+
+`cooldown_seconds` 取**正整数**或符号值 **`"tomorrow"`**：
+
+- 正整数：冷却固定秒数。
+- `"tomorrow"`：冷却到**次日 00:01（CST）**，固定含 1 分钟缓冲以避开 00:00:00
+  的重置瞬间。适用于额度类错误（`run_out_limit`）——额度按自然日重置，用固定秒数
+  （如 6h）会在重置前提前到期，导致同一供给被反复撞到并重新冷却。
+
+**非法值拒绝加载**：`cooldown_seconds` 既非正整数也非 `"tomorrow"` 时，整份配置被拒，
+运行中的服务继续用上一份配置（日志记录 `config.reload.rejected` 与字段路径
+`top.cooldown_rules[N].cooldown_seconds`）。不做静默跳过——跳过等于让该 errorcode
+永不冷却，故障供给会被反复选中，比拒绝加载更难发现。
+
+正文错误须先由 `body_error_rules` 识别，其错误码也须匹配冷却规则才能触发相应冷却和切换。**正文识别对 `200` 正常响应与上游非 2xx 错误体同样生效**：非 2xx 命中规则时优先按规则里的虚拟 `errorcode` 取冷却时长，未命中才回落 HTTP 状态码——例如把「模型未在账号目录」这类确定性错误配成 6 小时冷却，避免按 400 的 5 秒冷却反复重试同一坏供给。实际切换还取决于 route 的 `failover` 和可用供给。供给级 `cooldown_seconds` 和旧顶层 `default_cooldown_seconds` 不参与当前规则。
 
 完整样例见 [配置样例](../config/model_proxy_config.example.json)。
 

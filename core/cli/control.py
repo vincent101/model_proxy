@@ -415,7 +415,19 @@ class MacControl:
                           'process_unverified'}
             code = getattr(exc, 'code', None)
             suffix = f' ({code})' if isinstance(code, str) and code in safe_codes else ''
-            print(f'Error: {command}: identity or configuration unavailable{suffix}; outcome may be unknown.', file=self.err)
+            # 只有「配置字段路径」这一种 detail 会被展示：形如
+            # "invalid field: cooldown_rules[2].cooldown_seconds"。其余 detail 一律不输出，
+            # 因为异常文本可能含路径、token 或 header 内容。
+            field = ''
+            detail = getattr(exc, 'detail', None)
+            if isinstance(detail, str):
+                # 路径形如 top.cooldown_rules[0].cooldown_seconds：标识符与数字索引可交替出现。
+                m = re.fullmatch(
+                    r'invalid field: ([A-Za-z_][A-Za-z0-9_]*(?:(?:\[\d+\])|\.[A-Za-z_][A-Za-z0-9_]*)*)',
+                    detail)
+                if m:
+                    field = f'; {m.group(1)}'
+            print(f'Error: {command}: identity or configuration unavailable{suffix}{field}; outcome may be unknown.', file=self.err)
         except LockError as exc:
             codes = {'preflight_changed', 'preflight_failed', 'identity_changed',
                      'identity_unknown', 'lock_conflict', 'access_unverified',
