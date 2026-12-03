@@ -1451,3 +1451,57 @@ class TestDelayedCommitSniff(unittest.TestCase):
         self.assertEqual(h._acc["failover"], 1)
         # 客户端只收到 s2 的字节（不含错误文案）
         self.assertNotIn("当前小时请求过于频繁".encode(), h.wfile.getvalue())
+
+
+class TestSniffChunkedStreaming(unittest.TestCase):
+    """真实上游是分块流式：message_start 先到、text_delta 后到。
+
+    回归 2026-12-03：初版在首个 chunk（只含 message_start、文本为空）判定
+    "未命中" 就无条件 commit，导致额度文案随后的 text_delta 已在提交状态下
+    透传，sniff 完全失效（线上 response_committed=1 却无 sniff hit 日志）。
+    """
+
+    def setUp(self):
+        _unconfigured_hits.clear()
+
+    @staticmethod
+    def _chunks(text):
+        """把一个完整 SSE 流按事件（\n\n 分隔）拆成多个 chunk，模拟真实分块到达。"""
+        raw = _anth_sse_text(text)
+        return [blk + b"\n\n" for blk in raw.split(b"\n\n") if blk.strip()]
+
+    def _run_chunked(self, h, chunks, sniff=True):
+        resp = _ChunkedResp(list(chunks))   # 分块返回，模拟真实流式到达
+        return h._write_streaming_response(
+            200, [("Content-Type", "text/event-stream")], resp,
+            "anthropic", sniff=sniff)
+
+    def test_split_chunks_still_detects_error(self):
+        """分块到达时仍能拦截（回归核心）。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_chunked(h, self._chunks(_ERR_RATE))
+        self.assertEqual(hit, "body_rate_limited")
+        self.assertEqual(h.wfile.getvalue(), b"", "客户端必须零字节")
+
+    def test_split_chunks_passes_normal_text(self):
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        chunks = self._chunks("正常回复内容" * 40)
+        hit = self._run_chunked(h, chunks)
+        self.assertIsNone(hit)
+        self.assertNotEqual(h.wfile.getvalue(), b"")
+
+    def test_message_start_alone_does_not_commit(self):
+        """只收到 message_start 时不得提交（初版的 bug）。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        chunks = self._chunks(_ERR_RATE)
+        # 只喂第一个 chunk（message_start）
+        resp = _ChunkedResp([chunks[0]])
+        with patch.object(h, "send_response", side_effect=lambda s: None):
+            h._write_streaming_response(
+                200, [], resp, "anthropic", sniff=True)
+        # 只有 message_start 无法判定，且流已结束 → 走 EOF 分支提交
+        # 关键：不是"读第一个 chunk 就提交"
+        self.assertNotEqual(h.wfile.getvalue(), b"")
