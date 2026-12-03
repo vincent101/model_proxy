@@ -432,7 +432,15 @@ class PassthroughTerminalTracker:
             raise TranslationError(f"unsupported stream source: {self.source}", reason="malformed_stream")
 
     def _usage(self, usage: dict) -> None:
-        if usage.get("input_tokens") is not None:
+        if self.source == "anthropic":
+            # Anthropic 的 input_tokens 不含缓存部分，须合并 cache_creation/cache_read
+            # 才是真实输入量（见 _anthropic_input_total）。
+            total_in = _anthropic_input_total(usage)
+            if total_in is not None:
+                self.acc["usage_in"] = total_in
+        elif usage.get("input_tokens") is not None:
+            # responses：input_tokens 已是总量（cached_tokens 是它的子集），
+            # 再加缓存会重复计数。
             self.acc["usage_in"] = usage.get("input_tokens") or 0
         if usage.get("output_tokens") is not None:
             self.acc["usage_out"] = usage.get("output_tokens") or 0
@@ -2001,6 +2009,33 @@ def _input_to_messages(input_items, alias_by_pair=None) -> list:
 # 模块 B'：非流式响应转换 Anthropic -> Responses（反向规格 §2）
 # ============================================================================
 
+def _anthropic_input_total(usage: dict) -> int | None:
+    """Anthropic 源的「输入总量」= 未缓存 + 写缓存 + 读缓存。
+
+    Anthropic 的 ``input_tokens`` **不含缓存部分**：缓存命中与写入是两条独立计费项
+    （``cache_read_input_tokens`` / ``cache_creation_input_tokens``）。只读
+    ``input_tokens`` 会把真实输入量严重低估——长会话几乎全命中缓存时，
+    ``input_tokens`` 可能只有个位数。
+
+    本函数把它们合成一个总量，用于观测与账本。**不区分是否缓存**（用户口径：
+    统一算作输入），因此无需额外的 cache 字段。
+
+    ``input_tokens`` 缺失/非法时返回 None（不臆造）；两个 cache 字段缺失按 0 计。
+    """
+    u = usage or {}
+    base = u.get("input_tokens")
+    if base is None:
+        return None
+    if type(base) is not int or base < 0:
+        return None
+    total = base
+    for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+        extra = u.get(key)
+        if type(extra) is int and extra > 0:
+            total += extra
+    return total
+
+
 def _extract_reasoning_tokens(usage: dict) -> int:
     """从任意上游协议 usage dict 防御性多路径读取 reasoning/thinking token 数。
 
@@ -2030,7 +2065,11 @@ def _anthropic_usage_to_responses(usage: dict) -> dict:
         _rl.warning("missing_usage_responses", logger,
                     "anthropic response missing usage field, responses usage will be all-zero")
     u = usage or {}
-    in_tok = u.get("input_tokens", 0) or 0
+    # Responses 语义：input_tokens 是总量，cached_tokens 只是它的子集。
+    # Anthropic 的 input_tokens 不含缓存，故此处合并 cache_creation/cache_read。
+    in_tok = _anthropic_input_total(u)
+    if in_tok is None:
+        in_tok = u.get("input_tokens", 0) or 0
     out_tok = u.get("output_tokens", 0) or 0
     return {
         "input_tokens": in_tok,
@@ -2284,11 +2323,13 @@ class AnthropicToResponsesStreamAdapter:
     def _absorb_token_counts(self, usage: dict) -> None:
         # Anthropic counts are snapshots; malformed values never replace a
         # previously trusted count. bool is not a token count despite int inheritance.
-        for key, attr in (("input_tokens", "usage_in"),
-                          ("output_tokens", "usage_out")):
-            value = usage.get(key)
-            if type(value) is int and value >= 0:
-                setattr(self, attr, value)
+        # 输入合并 cache_creation/cache_read（Anthropic 的 input_tokens 不含缓存部分）。
+        total_in = _anthropic_input_total(usage)
+        if total_in is not None:
+            self.usage_in = total_in
+        value = usage.get("output_tokens")
+        if type(value) is int and value >= 0:
+            self.usage_out = value
 
     # ---- 主入口 ----
 
