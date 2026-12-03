@@ -143,19 +143,23 @@ if exist config\model_proxy_config.json (echo 配置已存在，未覆盖) else 
    两个凭据都在默认位置时，这个文件**可以不建**；写了也是显式声明（便于换机器时对照）。
    改完按 `(mtime, size)` 自动生效，不需要重启。
 
-   **桥库**（仅 `catpaw-ide` 需要）：由 `build-catpaw-bridge` workflow 按平台产出
-   （macOS `.dylib` / Windows `.dll`），取回后放到下面任一处即可，**不需要配置**——
-   文件名后缀与路径都由代码按平台探测：
+   **桥库**（仅 `catpaw-ide` 需要）：**已随仓库分发，clone 即用**，不需要构建、不需要配置。
+   代码按平台+架构自动选：
 
-   | 位置 | 用途 | 是否入库 |
-   |---|---|---|
-   | `core/providers/catpaw_ide/go/dist/` | `go build` 输出目录 / CI artifact 解压处 | 否（`.gitignore`） |
-   | `~/.local/lib/` | 用户级安装位置 | 否（仓库外） |
+   | 平台 / 架构 | 仓库内路径 |
+   |---|---|
+   | macOS Apple Silicon | `core/providers/catpaw_ide/vendor/darwin-arm64/libcatpaw_bridge.dylib` |
+   | Windows x64 | `core/providers/catpaw_ide/vendor/windows-amd64/libcatpaw_bridge.dll` |
 
-   探测按上表顺序，取第一个存在的。**生产建议只放 `~/.local/lib/`**：`go/dist/` 属于构建
-   目录，重新 clone 或 `go clean` 后不存在，本地开发构建新版时才在那里。两个都有且版本不同
-   时以 `go/dist/` 为准。见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)、
-   [两个 CatPaw provider](docs/CONFIG.md#两个-catpaw-provider)。
+   探测顺序（取第一个存在的）：`vendor/<platform>-<arch>/` → `~/.local/lib/` →
+   `go/dist/`（本地 `go build` 输出，仅供开发调试）。
+
+   - **mac Intel / Linux 无预置产物**：需自行构建
+     （`cd core/providers/catpaw_ide/go && go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o dist/libcatpaw_bridge.so ./cmd/native`，需要 Go ≥1.24 + C 工具链），
+     产物放到 `~/.local/lib/`。
+   - 自建/升级桥库时务必带 `-trimpath`：否则会把构建机的绝对路径（含用户名）写进二进制。
+   - 见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)、
+     [两个 CatPaw provider](docs/CONFIG.md#两个-catpaw-provider)。
 3. 设置随机强 `admin_token`（≥32 字符，可打印 ASCII、无空格），并为每条 strategy 设置
    独立的 `client_token`，核对 routes、tiers 和 supplies 的引用。客户端实际填写的是
    `<admin_token>-<client_token>`，见「手动接线」。示例 strategy 使用 `route_pool`，

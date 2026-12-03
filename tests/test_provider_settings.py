@@ -126,6 +126,36 @@ class TestOverrideLayers(unittest.TestCase):
             self.assertEqual(catpaw_ide.resolve_paths({})[0], "/tmp/v2-rebuilt.json")
 
 
+class TestVendorBridgeLib(unittest.TestCase):
+    """vendor/<platform>-<arch>/ 是仓库自带的桥库，clone 即用、优先级最高。"""
+
+    def test_vendor_comes_first_when_present(self):
+        vendored = settings.vendor_bridge_lib()
+        if vendored is None:
+            self.skipTest("本平台无 vendor 产物（如 mac Intel / Linux）")
+        self.assertEqual(settings.bridge_lib_candidates()[0], vendored)
+        self.assertEqual(settings.default_bridge_lib(), vendored)
+
+    def test_vendor_path_follows_platform_and_arch(self):
+        key = settings._platform_key()
+        dirname = settings._VENDOR_DIR.get(key)
+        if dirname is None:
+            self.skipTest("本平台未登记 vendor 目录名")
+        suffix = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
+        vendored = settings.vendor_bridge_lib()
+        if vendored is None:
+            self.skipTest("本平台 vendor 产物缺失")
+        self.assertIn(dirname, vendored)
+        self.assertTrue(vendored.endswith(suffix))
+
+    def test_candidates_order_is_vendor_local_dist(self):
+        """三个候选的顺序：vendor → ~/.local/lib → go/dist。"""
+        cands = settings.bridge_lib_candidates()
+        self.assertEqual(len(cands), 3)
+        self.assertIn(os.path.join(".local", "lib"), cands[1])
+        self.assertIn(os.path.join("go", "dist"), cands[2])
+
+
 class TestSupplyValidation(unittest.TestCase):
     def test_ide_supply_without_paths_is_valid(self):
         from core.server import validate_supply_ext

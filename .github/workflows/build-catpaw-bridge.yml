@@ -78,7 +78,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           gcc --version
-          go build -buildmode=c-shared -o dist/libcatpaw_bridge.dll ./cmd/native
+          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o dist/libcatpaw_bridge.dll ./cmd/native
           if (-not (Test-Path dist/libcatpaw_bridge.dll)) { throw 'dll not produced' }
           Get-Item dist/libcatpaw_bridge.dll | Format-List Name,Length
 
@@ -140,7 +140,7 @@ jobs:
           CGO_ENABLED: '1'
         run: |
           mkdir -p dist
-          go build -buildmode=c-shared -o dist/libcatpaw_bridge.dylib ./cmd/native
+          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o dist/libcatpaw_bridge.dylib ./cmd/native
           test -f dist/libcatpaw_bridge.dylib
           ls -l dist
 
