@@ -122,10 +122,39 @@ if exist config\model_proxy_config.json (echo 配置已存在，未覆盖) else 
    - macOS 自动维护：先手动登录一次，再按 `mtsso_keeper` 的 README 安装 launchd 作业；
      守护不能代替首次登录。
 
-   凭据路径默认内置，换机器改 `config/provider_settings.json`（样例 `provider_settings.example.json`）。
-   桥库由 `build-catpaw-bridge` workflow 按平台产出（macOS `.dylib` / Windows `.dll`），取回后放到
-   `core/providers/catpaw_ide/go/dist/` 或 `~/.local/lib/` 即可——路径与文件名后缀都由代码按平台
-   探测，**不需要配置**。见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)、
+   **provider 级设置**（`config/provider_settings.json`，本机文件、不入 Git）只放两类东西：
+
+   | 段 | 可配项 | 说明 |
+   |---|---|---|
+   | `catpaw-cli` | `credential_file` | mcli 登录态路径，缺省 `~/.config/mcopilot-cli/.config.yaml` |
+   | `catpaw-ide` | `credential_file` | IDE 凭据路径，缺省 `~/.mtsso_keeper/catpaw_ide_session.json` |
+   | | `sniff_body_error` | `true` 时额度耗尽也能静默换供（见下），缺省 `false` |
+
+   ```json
+   {
+     "catpaw-cli": { "credential_file": "~/.config/mcopilot-cli/.config.yaml" },
+     "catpaw-ide": {
+       "credential_file": "~/.mtsso_keeper/catpaw_ide_session.json",
+       "sniff_body_error": true
+     }
+   }
+   ```
+
+   两个凭据都在默认位置时，这个文件**可以不建**；写了也是显式声明（便于换机器时对照）。
+   改完按 `(mtime, size)` 自动生效，不需要重启。
+
+   **桥库**（仅 `catpaw-ide` 需要）：由 `build-catpaw-bridge` workflow 按平台产出
+   （macOS `.dylib` / Windows `.dll`），取回后放到下面任一处即可，**不需要配置**——
+   文件名后缀与路径都由代码按平台探测：
+
+   | 位置 | 用途 | 是否入库 |
+   |---|---|---|
+   | `core/providers/catpaw_ide/go/dist/` | `go build` 输出目录 / CI artifact 解压处 | 否（`.gitignore`） |
+   | `~/.local/lib/` | 用户级安装位置 | 否（仓库外） |
+
+   探测按上表顺序，取第一个存在的。**生产建议只放 `~/.local/lib/`**：`go/dist/` 属于构建
+   目录，重新 clone 或 `go clean` 后不存在，本地开发构建新版时才在那里。两个都有且版本不同
+   时以 `go/dist/` 为准。见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)、
    [两个 CatPaw provider](docs/CONFIG.md#两个-catpaw-provider)。
 3. 设置随机强 `admin_token`（≥32 字符，可打印 ASCII、无空格），并为每条 strategy 设置
    独立的 `client_token`，核对 routes、tiers 和 supplies 的引用。客户端实际填写的是
