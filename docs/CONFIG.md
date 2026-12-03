@@ -103,7 +103,7 @@ Error: reload: reload_failed; loaded=no, cooldown_cleared=yes, error=config_reje
 | `reasoning_capability.effort_enum` | string[] | 可选 | target 侧真实支持的 effort 档位有序列表 | 默认 5 档 `off/low/medium/high/xhigh` |
 | `reasoning_capability.off_alias` | string | 可选 | 关闭动作具体落到哪个档位 | 含 off 则落 off，否则不设（走 STRIP） |
 | `credential_file` | string | 可选覆盖 | 凭据文件路径（`~` 展开），每请求读取；`catpaw-cli` 由 mc CLI 登录生成（keeper 可选），`catpaw-ide` 由 `catpaw_ide_session.py` 生成与维护；缺失或 `expire` 已过 → 500 且不冷却 | 模块默认 + `provider_settings.json` 段 |
-| `bridge_lib` | string | 可选覆盖 | 桥动态库路径（`~` 展开）；惰性加载并校验 ABI 版本，仅配置 IDE supply 时才加载 | 按平台默认 + `provider_settings.json` 段 |
+| `bridge_lib` | — | **不可配** | 桥动态库路径由代码按平台探测（见下），supply 或 `provider_settings.json` 里写该字段会被拒绝 | 代码探测 |
 
 mcli（CatPaw）的 `appkey_file`、`extra_headers`、`system_inject` 组合见项目内
 [配置样例](../config/model_proxy_config.example.json)的 `glm-53-mcli-example`；使用前须确认本机登录态有效。字段和校验限制以上表为准。
@@ -146,7 +146,6 @@ supply **只声明差异**：
   "catpaw-cli": { "credential_file": "~/.config/mcopilot-cli/.config.yaml" },
   "catpaw-ide": {
     "credential_file": "~/.mtsso_keeper/catpaw_ide_session.json",
-    "bridge_lib": "~/.local/lib/libcatpaw_bridge.dylib",
     "sniff_body_error": true
   }
 }
@@ -158,8 +157,10 @@ supply **只声明差异**：
   多账号/多桥库并存时才在单条 supply 上写覆盖。
 - 按 `(mtime, size)` 缓存，改文件后下一次请求即生效，**不需要重启**（路径变更与主配置
   reload 解耦）。
-- Windows：`bridge_lib` 默认解析成 `libcatpaw_bridge.dll`；换机时一般只需改这一行。这只是桥库路径，
-  不代表 IDE 登录与凭据写盘已在 Windows 验收。
+- **`bridge_lib` 不接受配置**：文件名后缀由平台决定（macOS `.dylib` / Windows `.dll` / Linux `.so`），
+  路径按优先级探测 `core/providers/catpaw_ide/go/dist/` → `~/.local/lib/`，取第一个存在的。
+  把桥库放到这两处之一即可；自定义位置的需求通过移动文件满足，不需要改配置。
+  这只是桥库路径，不代表 IDE 登录与凭据写盘已在 Windows 验收。
 
 #### `sniff_body_error`：额度耗尽也能静默换供
 
@@ -199,8 +200,8 @@ Actions → build-catpaw-bridge → Run workflow
   darwin/arm64  → libcatpaw_bridge.dylib
 ```
 
-下载对应 artifact 后放到 `bridge_lib` 指向的位置（默认 `~/.local/lib/`），
-或在 `provider_settings.json` 里指到任意路径。本地手工构建：
+下载对应 artifact 后放到探测位置之一：`core/providers/catpaw_ide/go/dist/`（仓库内，本地构建/CI
+解压即可）或 `~/.local/lib/`（用户级标准位置）。无需任何配置。本地手工构建：
 
 ```bash
 cd core/providers/catpaw_ide/go
@@ -260,8 +261,8 @@ python3 "$K/catpaw_ide_session.py" --login
 共用：两个都被占用时直接失败，先正常退出那边正在进行的登录，不要抢占端口。
 
 成功后凭据写入 `~/.mtsso_keeper/catpaw_ide_session.json`（状态、候选、锁、备份也在用户私有
-目录，不要复制进项目或分享）。代理保持默认 `credential_file`、配好 `bridge_lib` 即可用，
-无需 `keeper.py bootstrap`、无需安装 launchd。
+目录，不要复制进项目或分享）。代理保持默认 `credential_file`、把桥库放到探测位置
+（`go/dist/` 或 `~/.local/lib/`）即可用，无需 `keeper.py bootstrap`、无需安装 launchd。
 
 **日常维护（无守护）**
 

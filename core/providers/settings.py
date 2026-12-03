@@ -84,13 +84,33 @@ def reset_cache() -> None:
 
 # 平台相关的桥库默认目录与文件名后缀
 _BRIDGE_SUFFIX = {"darwin": ".dylib", "win32": ".dll", "linux": ".so"}
-_BRIDGE_DIR = {"darwin": "~/.local/lib", "win32": "~/.local/lib",
-               "linux": "~/.local/lib"}
+
+
+def bridge_lib_candidates() -> list[str]:
+    """按优先级列出桥库可能的位置（文件名按当前平台选后缀）。
+
+    1. 仓库内构建产物 `core/providers/catpaw_ide/go/dist/`
+       —— 本地 `go build` 或 CI artifact 解压到这里即可直接用；
+    2. 用户级安装位置 `~/.local/lib/`
+       —— 标准安装位置，换机器/换平台无需改配置。
+
+    **不提供配置项**：文件名后缀由平台决定，路径只在上述两处按序探测。
+    自定义位置的需求通过把文件放到标准位置满足。
+    """
+    suffix = _BRIDGE_SUFFIX.get(sys.platform, ".so")
+    name = f"libcatpaw_bridge{suffix}"
+    dist = Path(__file__).resolve().parent / "catpaw_ide" / "go" / "dist" / name
+    return [os.fspath(dist), os.path.expanduser(f"~/.local/lib/{name}")]
 
 
 def default_bridge_lib() -> str:
-    """按当前平台给出桥库默认路径（未配置任何东西时用它）。"""
-    platform = sys.platform
-    suffix = _BRIDGE_SUFFIX.get(platform, ".so")
-    folder = _BRIDGE_DIR.get(platform, "~/.local/lib")
-    return f"{folder}/libcatpaw_bridge{suffix}"
+    """桥库路径：返回第一个存在的候选；都不存在时返回用户级标准位置。
+
+    返回不存在的路径是刻意的——调用方加载时会给出明确错误，
+    而错误信息指向的位置就是用户应该放置桥库的地方。
+    """
+    candidates = bridge_lib_candidates()
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[-1]

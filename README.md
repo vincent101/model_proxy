@@ -122,9 +122,10 @@ if exist config\model_proxy_config.json (echo 配置已存在，未覆盖) else 
    - macOS 自动维护：先手动登录一次，再按 `mtsso_keeper` 的 README 安装 launchd 作业；
      守护不能代替首次登录。
 
-   路径默认内置，换机器改 `config/provider_settings.json`（样例 `provider_settings.example.json`）。
-   桥库由 `build-catpaw-bridge` workflow 按平台产出（macOS `.dylib` / Windows `.dll`），取回后把
-   路径写进 `bridge_lib`，见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)；字段见
+   凭据路径默认内置，换机器改 `config/provider_settings.json`（样例 `provider_settings.example.json`）。
+   桥库由 `build-catpaw-bridge` workflow 按平台产出（macOS `.dylib` / Windows `.dll`），取回后放到
+   `core/providers/catpaw_ide/go/dist/` 或 `~/.local/lib/` 即可——路径与文件名后缀都由代码按平台
+   探测，**不需要配置**。见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)、
    [两个 CatPaw provider](docs/CONFIG.md#两个-catpaw-provider)。
 3. 设置随机强 `admin_token`（≥32 字符，可打印 ASCII、无空格），并为每条 strategy 设置
    独立的 `client_token`，核对 routes、tiers 和 supplies 的引用。客户端实际填写的是

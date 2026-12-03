@@ -70,15 +70,18 @@ def sniff_body_error() -> bool:
 def resolve_paths(supply: dict) -> tuple[str, str]:
     """解析 (credential_file, bridge_lib)。
 
-    优先级：supply 字段 > provider_settings.json 的 catpaw-ide 段 > 模块默认值。
+    credential_file：supply 字段 > provider_settings.json 的 catpaw-ide 段 >
+    模块默认值（凭据由 mtsso_keeper 写入，换机器时路径可能不同）。
+
+    bridge_lib：**不接受配置**，由 ``default_bridge_lib()`` 按平台选后缀并
+    在标准位置探测（仓库 go/dist → ~/.local/lib）。文件名后缀是代码事实，
+    路径也不存在"每台机器不同"的差异，因此不进入配置面；写了该字段会被
+    ``validate_supply_ext`` 拒绝。
     """
     cred = (supply.get("credential_file")
             or provider_settings.get(PROVIDER, "credential_file")
             or DEFAULT_CREDENTIAL_FILE)
-    lib = (supply.get("bridge_lib")
-           or provider_settings.get(PROVIDER, "bridge_lib")
-           or default_bridge_lib())
-    return cred, lib
+    return cred, default_bridge_lib()
 
 
 def read_credential(path: str) -> dict:

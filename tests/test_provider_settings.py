@@ -64,11 +64,12 @@ class TestDefaults(unittest.TestCase):
 
 
 class TestOverrideLayers(unittest.TestCase):
+    """credential_file 可配（三层优先级）；bridge_lib 不可配（平台自动探测）。"""
+
     def test_settings_file_beats_default(self):
-        with _SettingsFile({"catpaw-ide": {
-                "credential_file": "/tmp/a.json", "bridge_lib": "/tmp/a.dll"},
-                "catpaw-cli": {"credential_file": "/tmp/m.yaml"}}):
-            self.assertEqual(catpaw_ide.resolve_paths({}), ("/tmp/a.json", "/tmp/a.dll"))
+        with _SettingsFile({"catpaw-ide": {"credential_file": "/tmp/a.json"},
+                            "catpaw-cli": {"credential_file": "/tmp/m.yaml"}}):
+            self.assertEqual(catpaw_ide.resolve_paths({})[0], "/tmp/a.json")
             self.assertEqual(catpaw_cli.credential_file(), "/tmp/m.yaml")
             self.assertEqual(
                 catpaw_cli.materialize({"id": "x", "protocol": "catpaw-cli",
@@ -76,17 +77,22 @@ class TestOverrideLayers(unittest.TestCase):
                 "/tmp/m.yaml")
 
     def test_supply_beats_settings_file(self):
-        with _SettingsFile({"catpaw-ide": {
-                "credential_file": "/tmp/a.json", "bridge_lib": "/tmp/a.dll"}}):
-            cred, lib = catpaw_ide.resolve_paths(
-                {"credential_file": "/s/b.json", "bridge_lib": "/s/b.so"})
-            self.assertEqual((cred, lib), ("/s/b.json", "/s/b.so"))
+        with _SettingsFile({"catpaw-ide": {"credential_file": "/tmp/a.json"}}):
+            cred, _lib = catpaw_ide.resolve_paths({"credential_file": "/s/b.json"})
+            self.assertEqual(cred, "/s/b.json")
 
     def test_partial_section_keeps_other_defaults(self):
-        with _SettingsFile({"catpaw-ide": {"bridge_lib": "/tmp/only.dll"}}):
+        with _SettingsFile({"catpaw-ide": {"credential_file": "/tmp/only.json"}}):
             cred, lib = catpaw_ide.resolve_paths({})
-            self.assertEqual(cred, catpaw_ide.DEFAULT_CREDENTIAL_FILE)
-            self.assertEqual(lib, "/tmp/only.dll")
+            self.assertEqual(cred, "/tmp/only.json")
+            # bridge_lib 永远来自平台探测，不受配置文件影响
+            self.assertEqual(lib, settings.default_bridge_lib())
+
+    def test_bridge_lib_ignores_settings_and_supply(self):
+        """bridge_lib 写了也不生效：文件名后缀是平台事实，路径由代码探测。"""
+        with _SettingsFile({"catpaw-ide": {"bridge_lib": "/tmp/ignored.dll"}}):
+            _cred, lib = catpaw_ide.resolve_paths({"bridge_lib": "/s/ignored.so"})
+            self.assertEqual(lib, settings.default_bridge_lib())
 
     def test_corrupt_file_is_fail_open(self):
         d = tempfile.mkdtemp()
@@ -111,12 +117,13 @@ class TestOverrideLayers(unittest.TestCase):
         # 缓存键是 (mtime_ns, size)。Windows 上同一时钟刻度内的两次写入可能得到
         # 相同的 mtime_ns，因此这里故意让内容长度不同，只测「文件变了要重新读」
         # 这个契约；同长度改写的边界见注释说明，不在这里断言。
-        with _SettingsFile({"catpaw-ide": {"bridge_lib": "/tmp/v1.dll"}}):
-            self.assertEqual(catpaw_ide.resolve_paths({})[1], "/tmp/v1.dll")
+        # bridge_lib 已不可配，改用 credential_file 验证缓存失效。
+        with _SettingsFile({"catpaw-ide": {"credential_file": "/tmp/v1.json"}}):
+            self.assertEqual(catpaw_ide.resolve_paths({})[0], "/tmp/v1.json")
             Path(os.environ["MODEL_PROXY_PROVIDER_SETTINGS"]).write_text(
-                json.dumps({"catpaw-ide": {"bridge_lib": "/tmp/v2-rebuilt.dll"}}),
+                json.dumps({"catpaw-ide": {"credential_file": "/tmp/v2-rebuilt.json"}}),
                 encoding="utf-8")
-            self.assertEqual(catpaw_ide.resolve_paths({})[1], "/tmp/v2-rebuilt.dll")
+            self.assertEqual(catpaw_ide.resolve_paths({})[0], "/tmp/v2-rebuilt.json")
 
 
 class TestSupplyValidation(unittest.TestCase):
@@ -125,12 +132,21 @@ class TestSupplyValidation(unittest.TestCase):
         validate_supply_ext({"id": "ide", "protocol": "catpaw-ide",
                              "target_model": "gpt-6.2-sol"})
 
-    def test_ide_supply_non_string_path_rejected(self):
+    def test_ide_supply_bridge_lib_rejected(self):
+        """bridge_lib 不可配：文件名后缀由平台决定，路径由代码探测。"""
+        from core.server import validate_supply_ext
+        with self.assertRaises(ValueError) as caught:
+            validate_supply_ext({"id": "ide", "protocol": "catpaw-ide",
+                                 "target_model": "gpt-6.2-sol",
+                                 "bridge_lib": "/tmp/x.dylib"})
+        self.assertIn("bridge_lib", str(caught.exception))
+
+    def test_ide_supply_credential_file_non_string_rejected(self):
         from core.server import validate_supply_ext
         with self.assertRaises(ValueError):
             validate_supply_ext({"id": "ide", "protocol": "catpaw-ide",
                                  "target_model": "gpt-6.2-sol",
-                                 "bridge_lib": 123})
+                                 "credential_file": 123})
 
     def test_ide_supply_still_rejects_appkey(self):
         from core.server import validate_supply_ext
