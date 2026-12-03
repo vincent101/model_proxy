@@ -171,19 +171,19 @@
   ],
   "strategies": [
     {
-      "client_token": "REPLACE_WITH_CC_CLIENT_TOKEN",
+      "client_token": "cc",
       "route_pool": [
         {
           "route_id": "mixed",
           "weight": 1
         }
       ],
-      "note": "Claude Code"
+      "note": "Claude Code（客户端填 <admin_token>-cc）"
     },
     {
-      "client_token": "REPLACE_WITH_CODEX_CLIENT_TOKEN",
+      "client_token": "cdx",
       "route_id": "responses-only",
-      "note": "Codex"
+      "note": "Codex（客户端填 <admin_token>-cdx）"
     }
   ]
 }

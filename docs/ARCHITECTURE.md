@@ -4,16 +4,26 @@
 
 ## 1. 入站鉴权识别
 
-`client_token` 从入站请求头提取（`extract_client_token`），兼容两种生态各自的标准鉴权写法：
+分两步：先提取原始值，再归一化为 `client_token`。
+
+**第一步 `extract_client_token`** 兼容两种生态各自的标准鉴权写法：
 
 - `Authorization: Bearer <token>`（OpenAI Chat Completions/Responses API 标准方式）
 - `x-api-key: <token>`（Anthropic 原生 API 标准方式，无 Bearer 前缀）
 
 优先级：`Authorization: Bearer` 优先，缺失或非 Bearer 前缀（如 `Basic ...`）则回退
-`x-api-key`；两者都提供且值不同时取 `Authorization`（这里 `client_token` 只是路由查表键，
-无密钥校验语义，不因此报错，与出站转发时同一 appkey 双发 `Authorization`+`x-api-key` 保持
-对称）；都没有则视为空 token，查不到任何 strategy，401。另有两条边界处理：`Bearer` scheme
-大小写不敏感（RFC 6750）、两种写法取到的值都会 `strip` 首尾空白。
+`x-api-key`；两者都提供且值不同时取 `Authorization`。`Bearer` scheme 大小写不敏感
+（RFC 6750），两种写法取到的值都会 `strip` 首尾空白。
+
+**第二步 `split_ingress_token`** 把原始值归一化为 `client_token`：
+
+- 合法形态只有一种：`<admin_token>-<client_token>`，前缀取自本机配置的 `admin_token`。
+- 用前缀精确比对（含 `-` 边界，`hmac.compare_digest`）剥离前缀，剩余部分即
+  `client_token`；因此 `admin_token` 或 `client_token` 自身含 `-` 都不产生歧义。
+- 前缀不匹配、值为空、`admin_token` 未配置 → 一律 401（fail-closed）。
+- 剥离后的 `client_token` 才进入 `_acc`、ACCESS 日志与账本；admin 部分不落任何持久化位置。
+
+裸 `client_token`（如 `cc`）不再被接受——它只是路由查表键，无密钥校验语义。
 
 只支持这两种写法，不识别 Azure OpenAI 风格的 `api-key`（无 `x-` 前缀）等其他生态专属写法——
 当前接入的客户端未见这类需求，避免为不存在的场景增加解析面。
@@ -72,9 +82,10 @@
   │  POST /v1/messages   body: {"model": "claude-sonnet", ...}
   ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│ ① 入站鉴权识别 extract_client_token         （见「入站鉴权识别」） │
-│     Bearer 优先→回退 x-api-key→都无则空 token→401                  │
-│     → client_token                                                 │
+│ ① 入站鉴权识别                               （见「入站鉴权识别」） │
+│     extract_client_token: Bearer 优先→回退 x-api-key               │
+│     split_ingress_token:  剥离 <admin_token>- 前缀 → 失败即 401    │
+│     → client_token（admin 部分不落日志/账本）                       │
 ├────────────────────────────────────────────────────────────────────┤
 │ ② 入站协议识别 detect_source                （见「入站协议识别」） │
 │     path 尾缀（大小写不敏感）→ body 特征兜底 → unknown             │

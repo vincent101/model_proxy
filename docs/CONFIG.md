@@ -348,7 +348,8 @@ ls ~/.config/mcopilot-cli/.config.yaml
 }
 ```
 
-- `client_token`：客户端请求鉴权头里的 token，代理据此找到对应 strategy（提取规则见
+- `client_token`：**路由标签**（不是密钥）。客户端入站头里实际是 `<admin_token>-<client_token>`，
+  服务端剥离前缀后用它查找对应 strategy（提取规则见
   [ARCHITECTURE.md](ARCHITECTURE.md)「入站鉴权识别」，`Authorization: Bearer <token>` 与
   `x-api-key: <token>` 两种写法均支持）。
 - `route_id`：该 token 绑定的 route 家族 id，必须是 routes 里存在的 id。运行时切换家族用
@@ -365,7 +366,7 @@ ls ~/.config/mcopilot-cli/.config.yaml
 
 | 字段 | 类型 | 必填 | 语义 | 默认值 |
 |---|---|---|---|---|
-| `client_token` | string | 必填 | 客户端鉴权 token，代理据此查找 strategy | — |
+| `client_token` | string | 必填 | 路由标签；客户端实际提交 `<admin_token>-<client_token>`，剥离前缀后用于查找 strategy | — |
 | `route_id` | string | 与 `route_pool` 二选一 | 绑定的单个 route 家族 id；与 `route_pool` 互斥（同时出现写入侧拒绝，运行时容错按 route_pool 处理并打 warning） | — |
 | `route_pool` | `{route_id, weight}[]` | 与 `route_id` 二选一 | 按 session 一致性哈希分配的候选 route 列表；`weight` 可选，默认 1，非正整数静默视为 1 | — |
 | `dispatch.session_overrides` | — | 已移除 | session override 已迁移到独立 sidecar 文件 `config/session_overrides.json`，不再是 strategy 字段。通过 `$route` 命令或直接编辑 sidecar 维护 | — |

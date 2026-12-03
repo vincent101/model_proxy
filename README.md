@@ -14,7 +14,7 @@ version: 0.16
 
 | 能力 | 说明 |
 |---|---|
-| **多客户端共用** | 每个客户端拿一个 `client_token`，各走自己的 strategy/route，互不影响 |
+| **多客户端共用** | 每个客户端拿 `<admin_token>-<client_token>`，各走自己的 strategy/route，互不影响 |
 | **按会话选路** | `route_pool` 按会话哈希稳定分配；对话里发 `$route <id>` 可临时固定本会话线路 |
 | **档位路由** | 请求模型只认 `claude-{fable,opus,sonnet,haiku}` 四档，实际上游模型由供给决定（可跨厂商） |
 | **协议转换** | Anthropic ↔ Responses ↔ Chat 双向转换，客户端协议与上游协议解耦 |
@@ -40,7 +40,8 @@ version: 0.16
 
 - **转换有损**：跨协议会改写模型名、推理字段、部分签名和 item ID，
   不保证语义等价；同协议也不是字节透传。
-- **只做模型路由，不做鉴权中心**：`client_token` 是路由查表键，不是密钥校验；
+- **入站凭证固定为复合形态**：`<admin_token>-<client_token>`。`client_token` 只是路由
+  查表键，靠 `admin_token` 前缀才构成密钥校验；裸 `client_token` 一律 401。
   上游 `appkey`/`appkey_file` 只供出站，绝不能发给客户端。
 - **流一旦提交就不能换供给**：切换发生在响应开始之前；流内失败只影响后续请求。
 - **平台支持**：macOS 有长期真实使用证据；Windows 可用（CLI 生命周期、启动 preflight、
@@ -125,7 +126,10 @@ if exist config\model_proxy_config.json (echo 配置已存在，未覆盖) else 
    桥库由 `build-catpaw-bridge` workflow 按平台产出（macOS `.dylib` / Windows `.dll`），取回后把
    路径写进 `bridge_lib`，见 [桥库从哪来](docs/CONFIG.md#桥库从哪来)；字段见
    [两个 CatPaw provider](docs/CONFIG.md#两个-catpaw-provider)。
-3. 设置相互独立的随机强 `admin_token` 和 strategy `client_token`，核对 routes、tiers 和 supplies 的引用。示例 strategy 使用 `route_pool`，不是单值 `route_id`。
+3. 设置随机强 `admin_token`（≥32 字符，可打印 ASCII、无空格），并为每条 strategy 设置
+   独立的 `client_token`，核对 routes、tiers 和 supplies 的引用。客户端实际填写的是
+   `<admin_token>-<client_token>`，见「手动接线」。示例 strategy 使用 `route_pool`，
+   不是单值 `route_id`。
 4. 密钥和配置不得提交或分享。Mac 保持私有文件权限（示例命令已 `umask 077` + `chmod 600`）；Windows 上配置与日志落在项目内 `.runtime/`，私有 ACL 检查失败时不要绕过或反复重试：记录并脱敏错误，参考 [Windows 路径与 ACL 限制](docs/designs/2026-11-16-model-proxy-Windows路径ACL默认目录兼容方案.md)，必要时请管理员协助核对路径和权限。
 
 ### 2. 启动、接线并验证
@@ -177,7 +181,11 @@ model_proxy_cli.bat logs
 
 ### Claude / Codex 手动接线
 
-替换 `<PORT>` 和 `<CLIENT_TOKEN>`：端口为实际监听端口，token 是已绑定 strategy 的客户端凭证，不是上游 appkey。客户端配置中的 token 明文存盘，须限制访问。
+**凭证形态固定**：`<admin_token>-<client_token>`，前缀取自本机配置的 `admin_token`，
+后半段是 strategy 里登记的 `client_token`（如 `cc`、`cdx`）。裸 `client_token` 一律 401。
+
+下文片段中的 `<CREDENTIAL>` 均指这个完整拼接值，不是上游 appkey，也不是裸 `client_token`。
+客户端配置中的该值明文存盘，须限制访问。
 
 Claude：将以下字段合并进 `~/.claude/settings.json`；确认所选 route 包含相应 tier。FABLE 仅在需要且 route 已配置时加入：
 
@@ -185,7 +193,7 @@ Claude：将以下字段合并进 `~/.claude/settings.json`；确认所选 route
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://localhost:<PORT>/",
-    "ANTHROPIC_AUTH_TOKEN": "<CLIENT_TOKEN>",
+    "ANTHROPIC_AUTH_TOKEN": "<CREDENTIAL>",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku",
@@ -206,14 +214,14 @@ model_provider = "model_proxy"
 name = "model_proxy"
 base_url = "http://localhost:<PORT>/v1"
 wire_api = "responses"
-experimental_bearer_token = "<CLIENT_TOKEN>"
+experimental_bearer_token = "<CREDENTIAL>"
 ```
 
 `name` 是手配字段，不表示安装器自动添加。重启 Codex，发最小消息并检查 ACCESS 的 `source=responses` 和选路、终态。
 
 ### Hermes / OpenClaw 手动接线
 
-Hermes 将以下合并到 `~/.hermes/config.yaml`，在 `~/.hermes/.env` 设置 `HERMES_MODEL_PROXY_KEY=<CLIENT_TOKEN>`：
+Hermes 将以下合并到 `~/.hermes/config.yaml`，在 `~/.hermes/.env` 设置 `HERMES_MODEL_PROXY_KEY=<CREDENTIAL>`：
 
 ```yaml
 custom_providers:
@@ -231,7 +239,7 @@ OpenClaw 将以下节点合并到 `~/.openclaw/openclaw.json` 的 `models.provid
 {
   "model_proxy": {
     "baseUrl": "http://localhost:<PORT>/",
-    "apiKey": "<CLIENT_TOKEN>",
+    "apiKey": "<CREDENTIAL>",
     "api": "anthropic"
   }
 }
@@ -248,7 +256,9 @@ client_token → strategy → route / route_pool → 请求 model 对应 tier
 
 例如虚构的 Anthropic 消息带 `claude-sonnet` 和某 client token：匹配 strategy 后选 route 的 `sonnet` 供给列表，可选中 Responses supply，再以其真实 `target_model` 和端点发送转换后的请求。入站协议由请求路径及 body 识别；普通出站使用 supply 的完整 URL 和净化后的 query，不是任意 path 都无关。模型只精确识别 `claude-opus`、`claude-sonnet`、`claude-haiku`、`claude-fable`，不是任意上游模型名；上游模型由 supply 替换。
 
-客户端凭据 `client_token` 匹配 strategy；`admin_token` 用于控制 API；上游 `appkey`/`appkey_file` 仅供出站，**不要发给客户端**。入站取 Bearer，未取到时回退 `x-api-key`。
+客户端凭证 `<admin_token>-<client_token>`：服务端先校验 `admin_token` 前缀，再用剩余部分匹配
+strategy；`admin_token` 同时用于控制 API（`X-Proxy-Admin-Token`）。上游 `appkey`/`appkey_file`
+仅供出站，**不要发给客户端**。入站取 Bearer，未取到时回退 `x-api-key`。
 
 ### 添加或修改线路
 
@@ -364,7 +374,14 @@ Test-NetConnection -ComputerName "server.local" -Port 18889
 
 TCP 可达不等于模型可用：重启远端客户端、发送最小消息，在服务端对照该请求 ACCESS 的选路和终态。
 
-**安全边界**：`allow_hosts` 只检查可伪造的 HTTP Host、缓解 DNS rebinding，不是客户端鉴权或来源 IP 白名单；HTTP 无 TLS，凭证可能被网络观察。保护 token、限制网络可达面，禁止通过端口转发、UPnP 或 DMZ 暴露公网。
+**安全边界**：入站鉴权靠 `<admin_token>-<client_token>` 复合凭证——`admin_token` 是唯一的
+密钥部分，`client_token` 只是路由标签。因此：
+
+- `admin_token` 必须随机、够长（≥32 字符）、不与其他系统复用；泄漏等于开放全部入站入口，
+  须立即轮换并同步更新所有客户端。
+- `allow_hosts` 只检查可伪造的 HTTP Host、缓解 DNS rebinding，**不是**客户端鉴权或来源 IP
+  白名单；HTTP 无 TLS，凭证可能被网络观察。保护 token、限制网络可达面，禁止通过端口转发、
+  UPnP 或 DMZ 暴露公网。
 
 本机 SessionStart 可通过 `hooker/ensure_model_proxy.sh`（Windows 对应 `.bat`）委托 CLI `on`；`install` 仅识别标准 vault 布局并经确认时维护 hook，独立 clone/worktree 不向上猜 vault，首次交互确认仍须本人完成。运行中崩溃不会自动自愈；服务端睡眠、关机或离网不可达，远端请求不会触发其 hook，须在服务端恢复。
 
