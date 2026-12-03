@@ -12,6 +12,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.server import ModelProxyHandler, build_target_url, detect_operation, detect_source
 from core.thinking_guard import ThinkingStripStore
+# ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ingress_auth import ADMIN_TOKEN, auth_header
 
 
 class FakeResponse:
@@ -29,6 +32,7 @@ class Config:
         self.route = {"id": "r1", "tiers": {"opus": [s["id"] for s in supplies]}, "failover": failover}
     def maybe_reload(self): pass
     def get_strategies(self): return [{"client_token": "tok", "route_id": "r1"}]
+    def get_admin_token(self): return ADMIN_TOKEN
     def get_routes_map(self): return {"r1": self.route}
     def get_supply_map(self): return self.supplies
     def get_upstream_timeout(self): return 10
@@ -67,7 +71,7 @@ class TestCountTokens(unittest.TestCase):
                                    pref_store=SimpleNamespace(), sidecar_store=Sidecar(),
                                    thinking_strip_store=ThinkingStripStore())
         h.path = "/v1/messages/count_tokens"
-        h.headers = {"Authorization": "Bearer tok", "Content-Length": str(len(raw))}
+        h.headers = {"Authorization": f"Bearer {ADMIN_TOKEN}-tok", "Content-Length": str(len(raw))}
         h.rfile = io.BytesIO(raw)
         h._acc = {"status": 0, "source": "", "operation": "", "route": "", "tier": "", "supply": "",
                   "target_protocol": "", "conversion_kind": "", "failover": 0, "attempts": 0,

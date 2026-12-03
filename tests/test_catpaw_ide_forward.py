@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.server import ModelProxyHandler  # noqa: E402
+# ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ingress_auth import ADMIN_TOKEN, auth_header
 from core.thinking_guard import ThinkingStripStore  # noqa: E402
 
 GO_DIR = ROOT / "core" / "providers" / "catpaw_ide" / "go"
@@ -40,6 +43,10 @@ class _Config:
 
     def get_strategies(self):
         return [{"client_token": "tok", "route_id": "r1"}]
+
+    def get_admin_token(self):
+        return ADMIN_TOKEN
+
 
     def get_routes_map(self):
         return self._rm
@@ -104,7 +111,7 @@ def _handler(supplies, tier, body, cooldown, body_error_rules=None,
     h = ModelProxyHandler.__new__(ModelProxyHandler)
     h.server = ns
     h.path = "/v1/messages"
-    h.headers = {"Authorization": "Bearer tok", "Content-Length": str(len(raw))}
+    h.headers = {"Authorization": f"Bearer {ADMIN_TOKEN}-tok", "Content-Length": str(len(raw))}
     h.rfile = io.BytesIO(raw)
     h.wfile = io.BytesIO()
     h._acc = {k: v for k, v in {

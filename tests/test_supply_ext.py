@@ -39,6 +39,9 @@ from core.server import (  # noqa: E402
     resolve_appkey,
     validate_supply_ext,
 )
+# ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ingress_auth import ADMIN_TOKEN, auth_header  # noqa: E402
 from core.thinking_guard import ThinkingStripStore  # noqa: E402  # noqa: E402
 
 INJECT = "x-anthropic-billing-header: cc_version=2.1.196; cc_entrypoint=sdk-cli; cch=00000;"
@@ -83,6 +86,10 @@ class _FakeConfig:
 
     def get_strategies(self):
         return self._strategies
+
+    def get_admin_token(self):
+        return ADMIN_TOKEN
+
 
     def get_routes_map(self):
         return self._routes_map
@@ -186,7 +193,7 @@ def _make_handler(server_ns, body: dict, path="/v1/messages", extra_req_headers=
     h = ModelProxyHandler.__new__(ModelProxyHandler)
     h.server = server_ns
     h.path = path
-    h.headers = {"Authorization": "Bearer tok", "Content-Length": str(len(raw))}
+    h.headers = {"Authorization": f"Bearer {ADMIN_TOKEN}-tok", "Content-Length": str(len(raw))}
     h.headers.update(extra_req_headers or {})
     h.rfile = io.BytesIO(raw)
     h.wfile = io.BytesIO()

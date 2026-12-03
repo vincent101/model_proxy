@@ -18,7 +18,10 @@ sys.path.insert(0, str(ROOT))
 from core.providers import catpaw_cli as C  # noqa: E402
 from core.providers import http_compat as H  # noqa: E402
 from core import server as S  # noqa: E402
-from core.thinking_guard import ThinkingStripStore  # noqa: E402
+from core.thinking_guard import ThinkingStripStore
+# ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ingress_auth import ADMIN_TOKEN, auth_header  # noqa: E402
 
 
 class TestBuiltinConstants(unittest.TestCase):
@@ -100,7 +103,7 @@ class TestHeaderEquivalence(unittest.TestCase):
         cli["appkey_file"] = cred
 
         client_headers = {"Content-Type": "application/json", "User-Agent": "cc/1.0",
-                          "Authorization": "Bearer client", "Host": "h"}
+                          "Authorization": f"Bearer {ADMIN_TOKEN}-client", "Host": "h"}
         a = H.build_standard_headers(client_headers, H.resolve_appkey(legacy), 100,
                                      converted=True,
                                      extra_headers=legacy.get("extra_headers"))
@@ -141,6 +144,7 @@ class _Cfg:
 
     def maybe_reload(self): return False
     def get_strategies(self): return [{"client_token": "tok", "route_id": "r1"}]
+    def get_admin_token(self): return ADMIN_TOKEN
     def get_routes_map(self): return self._rm
     def get_supply_map(self): return self._sm
     def get_upstream_timeout(self): return 60
@@ -171,7 +175,7 @@ def _run_forward(supply):
         thinking_strip_store=ThinkingStripStore())
     h = S.ModelProxyHandler.__new__(S.ModelProxyHandler)
     h.server, h.path = ns, "/v1/messages"
-    h.headers = {"Authorization": "Bearer tok", "Content-Type": "application/json",
+    h.headers = {"Authorization": f"Bearer {ADMIN_TOKEN}-tok", "Content-Type": "application/json",
                  "Content-Length": str(len(raw))}
     h.rfile, h.wfile = io.BytesIO(raw), io.BytesIO()
     h._acc = {k: v for k, v in {

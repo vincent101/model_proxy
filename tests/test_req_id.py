@@ -19,6 +19,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 还需 tests/ 本身在 path 上：本文件以 `tests.test_budget_retry` 导入兄弟模块，
+# 而该模块内部 `from ingress_auth import ...` 是顶层导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.server import _req_local, _ReqIdFilter, _req_filter  # noqa: E402
 
