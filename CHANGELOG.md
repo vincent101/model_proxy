@@ -2,6 +2,35 @@
 
 ## 未发布
 
+### 桥库随仓库分发（vendor/），clone 即用
+
+**问题**：桥库是平台相关的 c-shared 二进制（`.dylib` / `.dll`），不能交叉编译，
+此前只能从 CI artifact 下载（需登录、90 天过期）或本地 `go build`（需 Go + C 工具链）。
+新用户 clone 后无法直接使用 `catpaw-ide`。
+
+**改法**：
+
+- 新增 `core/providers/catpaw_ide/vendor/<platform>-<arch>/`，存放已构建的桥库并入库：
+  `darwin-arm64/libcatpaw_bridge.dylib`、`windows-amd64/libcatpaw_bridge.dll`；
+  头文件 `vendor/libcatpaw_bridge.h`（两平台一致）。
+- `settings.bridge_lib_candidates()` 探测顺序改为
+  **vendor → `~/.local/lib/` → `go/dist/`**。`go/dist/` 降为最后，避免本地残留的
+  旧构建盖掉仓库自带或已安装的版本。
+- `_VENDOR_DIR` 按 `(sys.platform, machine)` 映射目录名，mac Intel 与 Linux 无预置
+  产物时会跳过 vendor 候选，回落到其余位置。
+- CI workflow 两个平台都加 `-trimpath -ldflags="-s -w"`：**不带 `-trimpath` 会把
+  构建机绝对路径（含用户名）写进二进制**。实测本机构建的旧产物含 40 处
+  `/Users/<user>/...`，加 `-trimpath` 后为 0。
+- README / CONFIG.md：改为「clone 即用」，并说明 mac Intel / Linux 需自行构建。
+
+**二进制体积**：dylib 7.2 MB、dll 16.9 MB（`-trimpath -s -w` 后）。入库后仓库增大
+约 24 MB；二进制不进 git-lfs，走普通对象存储（delta 压缩对二进制效果有限，后续
+每次更新桥库都会新增整份）。
+
+**不含敏感数据**：已核实二进制内无 token/secret/password 字面量（`accessToken` 等
+仅为 JSON tag 字段名）；`-trimpath` 清除了构建机路径。
+
+
 ### bridge_lib 改为按平台自动探测，不再可配
 
 **问题**：桥库路径此前可在 supply 或 `provider_settings.json` 里指定，但它其实

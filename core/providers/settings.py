@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -86,31 +87,70 @@ def reset_cache() -> None:
 _BRIDGE_SUFFIX = {"darwin": ".dylib", "win32": ".dll", "linux": ".so"}
 
 
+# 平台 → vendor 目录名。桥库是平台+架构相关的二进制，不能混用。
+# 目前 CI 产出 darwin/arm64 与 windows/amd64 两种；Linux 与 mac Intel 需自行构建。
+_VENDOR_DIR = {
+    ("darwin", "arm64"): "darwin-arm64",
+    ("win32", "amd64"): "windows-amd64",
+    ("win32", "x86_64"): "windows-amd64",
+}
+
+
+def _platform_key() -> tuple[str, str]:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        machine = "amd64"
+    return sys.platform, machine
+
+
+def vendor_bridge_lib() -> str | None:
+    """仓库内自带的桥库路径（`vendor/<platform>-<arch>/`），不存在返回 None。
+
+    随 git 分发，**clone 即用、无需构建**——这是新用户的默认来源。
+    """
+    suffix = _BRIDGE_SUFFIX.get(sys.platform, ".so")
+    key = _platform_key()
+    dirname = _VENDOR_DIR.get(key)
+    if dirname is None:
+        return None
+    path = (Path(__file__).resolve().parent / "catpaw_ide" / "vendor"
+            / dirname / f"libcatpaw_bridge{suffix}")
+    return os.fspath(path) if os.path.isfile(path) else None
+
+
 def bridge_lib_candidates() -> list[str]:
-    """按优先级列出桥库可能的位置（文件名按当前平台选后缀）。
+    """按优先级列出桥库位置（文件名按平台选后缀）。
 
-    1. 仓库内构建产物 `core/providers/catpaw_ide/go/dist/`
-       —— 本地 `go build` 或 CI artifact 解压到这里即可直接用；
-    2. 用户级安装位置 `~/.local/lib/`
-       —— 标准安装位置，换机器/换平台无需改配置。
+    1. `vendor/<platform>-<arch>/`  仓库自带，clone 即用（新用户默认来源）
+    2. `~/.local/lib/`              用户级安装位置（覆盖 vendor 用）
+    3. `go/dist/`                   本地 `go build` 输出目录（开发时放最后，
+                                    避免残留的旧构建盖掉正式产物）
 
-    **不提供配置项**：文件名后缀由平台决定，路径只在上述两处按序探测。
-    自定义位置的需求通过把文件放到标准位置满足。
+    **不提供配置项**：文件名后缀与目录都由平台+架构决定。要换版本就替换
+    对应位置的文件；要覆盖仓库自带版本，放到 `~/.local/lib/` 之前的位置
+    不存在（vendor 优先），因此换版本请直接替换 vendor 内文件或在
+    `go/dist/` 构建（仅供本地调试）。
     """
     suffix = _BRIDGE_SUFFIX.get(sys.platform, ".so")
     name = f"libcatpaw_bridge{suffix}"
-    dist = Path(__file__).resolve().parent / "catpaw_ide" / "go" / "dist" / name
-    return [os.fspath(dist), os.path.expanduser(f"~/.local/lib/{name}")]
+    base = Path(__file__).resolve().parent / "catpaw_ide"
+    out: list[str] = []
+    vendored = vendor_bridge_lib()
+    if vendored:
+        out.append(vendored)
+    out.append(os.path.expanduser(f"~/.local/lib/{name}"))
+    out.append(os.fspath(base / "go" / "dist" / name))
+    return out
 
 
 def default_bridge_lib() -> str:
-    """桥库路径：返回第一个存在的候选；都不存在时返回用户级标准位置。
+    """桥库路径：返回第一个存在的候选；都不存在时返回 vendor 期望位置。
 
-    返回不存在的路径是刻意的——调用方加载时会给出明确错误，
-    而错误信息指向的位置就是用户应该放置桥库的地方。
+    返回不存在的路径是刻意的——调用方加载时会给出明确错误，而错误信息
+    指向的位置就是用户应该放置（或重新构建）桥库的地方。
     """
     candidates = bridge_lib_candidates()
     for path in candidates:
         if os.path.isfile(path):
             return path
-    return candidates[-1]
+    return candidates[0]

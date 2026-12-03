@@ -157,17 +157,18 @@ supply **只声明差异**：
   多账号并存时才在单条 supply 上写覆盖。`bridge_lib` 已被排除，见下。
 - 按 `(mtime, size)` 缓存，改文件后下一次请求即生效，**不需要重启**（路径变更与主配置
   reload 解耦）。
-- **`bridge_lib` 不接受配置**：文件名后缀由平台决定（macOS `.dylib` / Windows `.dll` / Linux `.so`），
-  路径按优先级探测，取第一个存在的：
+- **`bridge_lib` 不接受配置**：文件名后缀与目录都由平台+架构决定，按优先级探测，取第一个存在的：
 
   | 顺序 | 位置 | 性质 |
   |---|---|---|
-  | 1 | `core/providers/catpaw_ide/go/dist/` | `go build` 输出目录 / CI artifact 解压处（`.gitignore`，重新 clone 后不存在） |
-  | 2 | `~/.local/lib/` | 用户级安装位置 |
+  | 1 | `core/providers/catpaw_ide/vendor/<platform>-<arch>/` | **仓库自带，clone 即用**（已入库） |
+  | 2 | `~/.local/lib/` | 用户级安装位置（覆盖 vendor 用） |
+  | 3 | `core/providers/catpaw_ide/go/dist/` | `go build` 输出目录（`.gitignore`，仅本地开发） |
 
-  **生产建议只放 `~/.local/lib/`**；`go/dist/` 留给本地开发构建。两处都有且版本不同时
-  以 `go/dist/` 为准——这是有意的（本地构建即生效），但意味着残留的旧构建会覆盖已安装的新版。
-  自定义位置的需求通过移动文件满足，不需要改配置。
+  已入库的平台产物：`darwin-arm64`（`.dylib`）、`windows-amd64`（`.dll`）。
+  **mac Intel 与 Linux 无预置产物**，需自行构建后放到 `~/.local/lib/`。
+
+  `go/dist/` 排最后是有意的：它是构建输出目录，残留的旧构建不应盖掉仓库自带或已安装的版本。
   这只是桥库路径，不代表 IDE 登录与凭据写盘已在 Windows 验收。
 
 #### `sniff_body_error`：额度耗尽也能静默换供
@@ -208,13 +209,19 @@ Actions → build-catpaw-bridge → Run workflow
   darwin/arm64  → libcatpaw_bridge.dylib
 ```
 
-下载对应 artifact 后放到探测位置之一：`core/providers/catpaw_ide/go/dist/`（仓库内，本地构建/CI
-解压即可）或 `~/.local/lib/`（用户级标准位置）。无需任何配置。本地手工构建：
+**日常无需这一步**：`darwin-arm64` / `windows-amd64` 的产物已随仓库分发，clone 即用。
+只有 mac Intel / Linux，或要更新桥库版本时才需要。
+
+CI 产物下载后放到 `~/.local/lib/`（用户级，覆盖仓库自带版本）或替换 `vendor/` 内对应文件。
+本地手工构建：
 
 ```bash
 cd core/providers/catpaw_ide/go
-go build -buildmode=c-shared -o ~/.local/lib/libcatpaw_bridge.dylib ./cmd/native
+go build -trimpath -ldflags="-s -w" -buildmode=c-shared \
+  -o ~/.local/lib/libcatpaw_bridge.dylib ./cmd/native
 ```
+
+`-trimpath` 不是可选项：不带它会把构建机绝对路径（含用户名）写进二进制。
 
 **正式构建不得带 `pocfake` 标签**（会把上游换成假 transport）。
 
