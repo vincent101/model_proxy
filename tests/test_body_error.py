@@ -1349,3 +1349,105 @@ class TestConversionBodyErrorAcrossAttempts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestDelayedCommitSniff(unittest.TestCase):
+    """延迟提交嗅探：响应头未发出前就能判定正文错误，从而静默 failover。
+
+    场景：CatPaw IDE 额度耗尽时返回 **200 + 结构完整的正常消息流**，
+    正文是「额度已使用完毕」。与 429 不同，此刻若不提前拦截，字节已流向
+    客户端，无法再换供给。
+    """
+
+    def setUp(self):
+        _unconfigured_hits.clear()
+
+    def _run_sniff(self, h, sse, sniff=True):
+        """直接调 _write_streaming_response，绕过 provider 判定。"""
+        resp = _FakeResp(sse)
+        with patch("core.server.urllib.request.urlopen", return_value=resp):
+            return h._write_streaming_response(
+                200, [("Content-Type", "text/event-stream")], resp,
+                "anthropic", sniff=sniff)
+
+    def test_hit_returns_code_and_writes_zero_bytes(self):
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_sniff(h, _anth_sse_text(_ERR_RATE))
+        self.assertEqual(hit, "body_rate_limited")
+        # 关键：客户端一个字节都没收到
+        self.assertEqual(h.wfile.getvalue(), b"")
+        self.assertEqual(h._acc["response_committed"], 0)
+
+    def test_normal_text_commits_and_passes_through(self):
+        good = "这是一段正常回复，" * 30
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_sniff(h, _anth_sse_text(good))
+        self.assertIsNone(hit)
+        self.assertNotEqual(h.wfile.getvalue(), b"")
+        self.assertEqual(h._acc["response_committed"], 1)
+
+    def test_tool_use_bypasses_sniff_immediately(self):
+        """出现 tool_use 块 → 不可能是错误文案，立即放行。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_sniff(h, _anth_sse_tool_use(_ERR_RATE))
+        self.assertIsNone(hit)
+        self.assertNotEqual(h.wfile.getvalue(), b"")
+
+    def test_sniff_off_keeps_original_behaviour(self):
+        """sniff=False（默认）时完全走老路径：字节照常转发，仅事后冷却。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        # 直调 writer 时 _forward 的 attempt 初始化不生效，supply 需手工写入
+        h._acc["supply"] = "s1"
+        hit = self._run_sniff(h, _anth_sse_text(_ERR_RATE), sniff=False)
+        self.assertIsNone(hit)
+        self.assertNotEqual(h.wfile.getvalue(), b"")
+        self.assertEqual(cd.calls, [("s1", 3600, "body_rate_limited")])
+
+    def test_no_rules_disables_sniff_and_commits(self):
+        """无 body_error_rules → 不做判定，直接提交（零回归）。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"], body_rules=[])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_sniff(h, _anth_sse_text(_ERR_RATE))
+        self.assertIsNone(hit)
+        self.assertNotEqual(h.wfile.getvalue(), b"")
+
+    def test_short_error_at_eof_still_detected(self):
+        """极短错误回复在 EOF 时才判定，仍能返回命中。"""
+        ns, cd = _make_server([_supply("s1")], ["s1"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+        hit = self._run_sniff(h, _anth_sse_text(_ERR_ROUTE))
+        self.assertEqual(hit, "body_route_miss")
+        self.assertEqual(h.wfile.getvalue(), b"")
+
+    def test_sniff_hit_then_failover_to_next_supply(self):
+        """catpaw-ide 命中额度文案后静默 failover：客户端只看到下一供给的正常回复。"""
+        from core.providers import catpaw_ide as ide
+        ide_supply = dict(_supply("s1"), protocol="catpaw-ide")
+        good_sse = _anth_sse_text("这是一段正常回复。" * 40)
+        ns, cd = _make_server([ide_supply, _supply("s2")], ["s1", "s2"])
+        h = _make_handler(ns, _anth_client_body(stream=True))
+
+        class _BridgeResp(_FakeResp):
+            pass
+
+        with patch.object(ide, "sniff_body_error", return_value=True), \
+                patch.object(ide, "resolve_paths", return_value=("/c", "/l")), \
+                patch.object(ide, "read_credential", return_value={}), \
+                patch.object(ide, "start_request",
+                             side_effect=[_BridgeResp(_anth_sse_text(_ERR_RATE)),
+                                          _BridgeResp(good_sse)]) as m, \
+                patch("core.server.urllib.request.urlopen",
+                      return_value=_FakeResp(good_sse)) as url_m:
+            h._forward("POST")
+        # 第 1 次走桥（s1，被嗅探命中），第 2 次走 urllib（s2，legacy）
+        self.assertEqual(m.call_count, 1)
+        self.assertEqual(url_m.call_count, 1)
+        self.assertEqual(cd.calls, [("s1", 3600, "body_rate_limited")])
+        self.assertEqual(h._acc.get("supply"), "s2")
+        self.assertEqual(h._acc["failover"], 1)
+        # 客户端只收到 s2 的字节（不含错误文案）
+        self.assertNotIn("当前小时请求过于频繁".encode(), h.wfile.getvalue())

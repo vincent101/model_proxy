@@ -45,6 +45,28 @@ def default_bridge_lib() -> str:
     return provider_settings.default_bridge_lib()
 
 
+def sniff_body_error() -> bool:
+    """是否对本 provider 的流式响应做「延迟提交 + 正文错误嗅探」。
+
+    CatPaw IDE 在上游额度耗尽时返回 **HTTP 200 + 结构完整的正常消息流**，
+    正文是「额度已使用完毕」这类文案。与 429/400 不同，此刻响应头已发出、
+    字节已流向客户端，无法再切换供给——只能事后冷却。
+
+    开启本项后，`_write_streaming_response` 会先缓冲首个文本片段（不提交响应头），
+    命中 body_error_rules 就冷却该供给并 failover 到下一个，客户端完全看不到
+    那条文案。
+
+    归属：这是 provider 的行为特征（该上游用什么方式表达错误），不是单条 supply
+    的差异，因此配置在 `config/provider_settings.json` 的 `catpaw-ide` 段：
+
+        {"catpaw-ide": {"sniff_body_error": true}}
+
+    默认关闭。文件缺失/键缺失即 false，不影响既有链路。
+    """
+    val = provider_settings.get(PROVIDER, "sniff_body_error")
+    return val is True
+
+
 def resolve_paths(supply: dict) -> tuple[str, str]:
     """解析 (credential_file, bridge_lib)。
 

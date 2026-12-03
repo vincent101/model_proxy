@@ -3282,8 +3282,30 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
 
                 # HTTP 2xx 后立即提交；流内失败不再切换 supply。
                 if is_stream and mode == PASSTHROUGH:
-                    self._write_streaming_response(
-                        resp_status, list(resp.getheaders()), resp, source)
+                    # provider 可选：延迟提交 + 正文错误嗅探（CatPaw IDE 的额度耗尽
+                    # 是「200 + 正常流 + 错误文案」，只有提前拦截才能静默 failover）。
+                    _sniff = (_handler == CATPAW_IDE and ide_provider.sniff_body_error())
+                    _sniff_hit = self._write_streaming_response(
+                        resp_status, list(resp.getheaders()), resp, source, sniff=_sniff)
+                    if _sniff_hit:
+                        # 冷却已由 writer 内的 _apply_body_error_cooldown 完成
+                        # （attempt 级幂等）。此处只决定是否换供给。
+                        _secs = resolve_cooldown_seconds(_sniff_hit, cs)
+                        if failover == "on" and _secs is not None:
+                            log.warning("cooldown+failover(sniff): supply=%s code=%s secs=%s",
+                                        supply_id, _sniff_hit, _secs)
+                            self._acc["failover"] = 1
+                            self._acc["attempt_errors"].append((supply_id, _sniff_hit))
+                            tried_set.add(supply_id)
+                            continue
+                        # 未配冷却策略 → 无法自动换路，按原有 200 语义如实回报。
+                        self._acc["final_error"] = f"body_error {_sniff_hit} (no cooldown rule)"
+                        _record_unconfigured(_sniff_hit)
+                        self._write_buffered_response(
+                            503, [], error_body_for_source(
+                                source, 503,
+                                f"upstream returned body error: {_sniff_hit}"))
+                        return
                     if (self._acc.get("stop_reason") in (
                             "max_tokens", "incomplete:max_output_tokens")
                             and not self._acc.get("stream_content")):
@@ -3936,19 +3958,77 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     _SKIP_RESP_HEADERS = {"transfer-encoding", "content-length"}
+    # 延迟提交时，累积到这么多「正文文本字符」仍未命中 body_error 就放行。
+    # 与 body_error 规则默认 max_text_len（200）对齐：错误文案本身很短，
+    # 一旦累积超过该长度仍未命中，可确定不是错误文案。
+    _SNIFF_TEXT_CHARS = 200
+    # 兜底：上游不吐文本（纯工具调用等）时，累积原始字节超过此值即放行。
+    _SNIFF_MAX_BYTES = 256 * 1024
+
     def _write_streaming_response(self, status: int, headers: list[tuple[str, str]], resp,
-                                  source: str = "") -> None:
-        """PASSTHROUGH 即时字节转发；observer 仅在正常 EOF 后决定是否补 error。"""
+                                  source: str = "", sniff: bool = False) -> str | None:
+        """PASSTHROUGH 流式写回。
+
+        默认即时字节转发；``sniff=True`` 时**延迟提交**：先缓冲到能判定正文是否为
+        错误文案，再决定是放行还是交还调用方做 failover。
+
+        返回 ``None`` 表示响应已正常结束/已提交；返回命中 body_error 的 errorcode
+        表示**响应头尚未发出**，调用方应 close 上游并换下一个 supply 重试
+        （此时客户端完全未收到任何字节）。
+        """
+        acc = getattr(self, "_acc", None)
+        observer = pt.PassthroughStreamObserver(source, acc) if source else None
+
+        pending: list[bytes] = []
+        pending_bytes = 0
+        committed = not sniff
+
+        def _commit():
+            """补发响应头，然后按序吐出已缓冲字节。"""
+            nonlocal committed
+            if hasattr(self, "_acc"):
+                self._acc["status"] = status
+                self._acc["response_committed"] = 1
+            self.send_response(status)
+            for hname, hval in headers:
+                if hname.lower() not in self._SKIP_RESP_HEADERS:
+                    self.send_header(hname, hval)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for buf in pending:
+                self._write_sse_chunk(buf)
+            pending.clear()
+            committed = True
+
+        def _sniff_verdict() -> str | None:
+            """命中则返回 errorcode；None 表示尚不能判定（继续缓冲）。"""
+            if observer is None:
+                return None
+            rules = cs.get_body_error_rules() if hasattr(self, "server") else []
+            if not rules:
+                return None
+            text, text_len, saw = observer.body_text_state()
+            if saw:
+                # 出现 tool_use/thinking 块 → 正常回复，立即放行
+                return None
+            if text_len >= self._SNIFF_TEXT_CHARS:
+                return None       # 累积足够仍未命中 → 放行（match 不会命中超长文本）
+            if pending_bytes >= self._SNIFF_MAX_BYTES:
+                return None       # 兜底放行
+            return match_body_error(text, rules, saw_tool_or_thinking=saw,
+                                    text_len=text_len)
+
+        cs = getattr(getattr(self, "server", None), "config_store", None)
         if hasattr(self, "_acc"):
             self._acc["status"] = status
-            self._acc["response_committed"] = 1
-        self.send_response(status)
-        for hname, hval in headers:
-            if hname.lower() not in self._SKIP_RESP_HEADERS:
-                self.send_header(hname, hval)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        observer = pt.PassthroughStreamObserver(source, getattr(self, "_acc", {})) if source else None
+            self._acc["response_committed"] = 0 if sniff else 1
+        if committed:
+            self.send_response(status)
+            for hname, hval in headers:
+                if hname.lower() not in self._SKIP_RESP_HEADERS:
+                    self.send_header(hname, hval)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
         try:
             while True:
                 try:
@@ -3961,9 +4041,39 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     return
                 if not chunk:
                     break
-                self._write_sse_chunk(chunk)
+                if committed:
+                    self._write_sse_chunk(chunk)
+                    if observer is not None:
+                        observer.feed(chunk)
+                    continue
+                # 延迟提交阶段：先缓冲并观察，再决定放行还是交还调用方。
+                pending.append(chunk)
+                pending_bytes += len(chunk)
                 if observer is not None:
                     observer.feed(chunk)
+                hit = _sniff_verdict()
+                if hit:
+                    # 响应头尚未发出，客户端零字节。冷却走统一的 attempt 级幂等
+                    # 收口（finally 里的 _maybe_body_error_cooldown 会因同一
+                    # attempts 键被跳过，不会重复写账）。
+                    log.warning("sniff hit before commit: supply=%s code=%s",
+                                (acc or {}).get("supply", ""), hit)
+                    if hasattr(self, "_acc"):
+                        self._acc["response_committed"] = 0
+                    self._apply_body_error_cooldown(hit)
+                    resp.close()
+                    return hit
+                _commit()
+            if not committed:
+                # 流结束仍未提交（极短回复）：此时才能最终判定。
+                hit = _sniff_verdict()
+                if hit:
+                    if hasattr(self, "_acc"):
+                        self._acc["response_committed"] = 0
+                    self._apply_body_error_cooldown(hit)
+                    resp.close()
+                    return hit
+                _commit()
             if observer is None:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -3995,7 +4105,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             # 正文错误收口判定（设计 §2.4 + 复核中2）：挂 finally 覆盖客户端断开 /
             # 上游读错提前退出（挂 finish() 后则这两类退出不判定不冷却）。
             # 当前请求不救：已透传字节零改动（B+ 边界）。
+            # sniff 命中路径已在返回前写过 body_error，helper 的 attempt 级幂等会跳过。
             self._maybe_body_error_cooldown(observer)
+        return None
 
     def _maybe_body_error_cooldown(self, observer) -> None:
         """流式收口正文错误判定并转交跨请求冷却。

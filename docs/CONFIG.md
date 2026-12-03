@@ -146,7 +146,8 @@ supply **只声明差异**：
   "catpaw-cli": { "credential_file": "~/.config/mcopilot-cli/.config.yaml" },
   "catpaw-ide": {
     "credential_file": "~/.mtsso_keeper/catpaw_ide_session.json",
-    "bridge_lib": "~/.local/lib/libcatpaw_bridge.dylib"
+    "bridge_lib": "~/.local/lib/libcatpaw_bridge.dylib",
+    "sniff_body_error": true
   }
 }
 ```
@@ -159,6 +160,33 @@ supply **只声明差异**：
   reload 解耦）。
 - Windows：`bridge_lib` 默认解析成 `libcatpaw_bridge.dll`；换机时一般只需改这一行。这只是桥库路径，
   不代表 IDE 登录与凭据写盘已在 Windows 验收。
+
+#### `sniff_body_error`：额度耗尽也能静默换供
+
+CatPaw IDE 在上游额度耗尽时返回 **HTTP 200 + 结构完整的正常消息流**，正文是
+「额度已使用完毕」这类文案。与 429/400 不同，此刻响应头已发出、字节已流向客户端，
+**无法再切换供给**——只能事后冷却，用户照样看到那条文案。
+
+开启 `sniff_body_error` 后，流式响应改为**延迟提交**：先缓冲首个文本片段
+（不发送响应头），一旦命中 `body_error_rules` 就冷却该供给并 failover 到下一个，
+客户端**完全收不到**错误文案。
+
+```json
+{"catpaw-ide": {"sniff_body_error": true}}
+```
+
+行为细节：
+
+| 项 | 说明 |
+|---|---|
+| 默认 | `false`（不改变既有链路） |
+| 生效范围 | 仅 `catpaw-ide` 供给的 PASSTHROUGH 流式响应 |
+| 何时放行 | 出现 `tool_use` / `thinking` 块；或正文累积 ≥200 字符仍未命中；或缓冲达 256 KB |
+| 命中后 | 冷却该供给 → 若 route 的 `failover=on` 则换下一个供给重试 |
+| 命中但无冷却规则 | 返回 503 + 错误码（不静默吞掉） |
+| 代价 | 首个文本片段到达前不提交响应头；正常回复的首 token 本来就要等，实际增量极小 |
+
+`legacy_http` 供给不需要开启——它们在额度不足时返回 429，走既有 failover 路径。
 
 #### 桥库从哪来
 

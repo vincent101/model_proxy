@@ -2,6 +2,35 @@
 
 ## 未发布
 
+### catpaw-ide 额度耗尽可静默换供（延迟提交 + 正文嗅探）
+
+**问题**：CatPaw IDE 在上游额度耗尽时返回 **HTTP 200 + 结构完整的正常消息流**，
+正文是「额度已使用完毕」。与 429/400 不同，此时响应头已发出、字节已流向客户端，
+无法再切换供给——只能事后冷却，用户照样看到那条文案。而 `body_rate_limited` /
+`body_route_miss` 能静默切换，是因为它们走非 2xx 路径（尚未提交响应）。
+
+**改法**（provider 级开关，默认关闭）：
+
+```json
+{"catpaw-ide": {"sniff_body_error": true}}
+```
+
+- `catpaw_ide.sniff_body_error()`：读 `provider_settings.json` 的 `catpaw-ide` 段，
+  按 `(mtime, size)` 缓存，改文件后下一次请求即生效，无需重启。
+- `_write_streaming_response(..., sniff=True)`：**延迟提交**——先缓冲、观察，再决定
+  放行还是交还调用方 failover。三种放行条件：出现 `tool_use`/`thinking` 块、
+  正文累积 ≥200 字符仍未命中、缓冲达 256 KB。
+- 命中时响应头尚未发出（客户端零字节），冷却走统一的
+  `_apply_body_error_cooldown`（attempt 级幂等），调用方只负责换供给。
+- 未配冷却规则时返回 503 + 错误码，不静默吞掉。
+
+**兼容性**：开关默认 false，行为与改造前完全一致；只影响 `catpaw-ide` 的
+PASSTHROUGH 流式响应。`legacy_http` 不需要开启（额度不足时返回 429，走既有路径）。
+
+**归属**：这是 provider 的行为特征（该上游用什么方式表达错误），不是单条 supply
+的差异，因此配置在 `provider_settings.json` 而非主配置的 supply 上。
+
+
 ### 修复 Anthropic 链路的输入 token 记账严重偏低
 
 **问题**：Anthropic 协议的 `input_tokens` **不含缓存部分**——缓存命中与写入是
