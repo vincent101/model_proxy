@@ -2,6 +2,31 @@
 
 ## 未发布
 
+### 入站凭证：可选复合 `<admin_token>-<client_token>`
+
+**问题**：代理主路径的 `client_token` 只是路由查表键，无密钥校验语义。
+`cc` / `cdx` 这类可猜值 + `listen: 0.0.0.0` + 局域网 `allow_hosts`，意味着任何
+能访问该端口的客户端都可使用本机配置的上游额度。
+
+**改法**：新增顶层开关 `require_ingress_secret`（缺省 `false`）。
+为 `true` 时入站 token 必须是 `<admin_token>-<client_token>`：
+
+- `core/server.py` 新增 `split_ingress_token()`：前缀精确比对（`hmac.compare_digest`），
+  剥离 admin 部分后只返回 `client_token`；admin_token 自身含 `-` 也无歧义。
+- `_forward` 在第 2 步归一化 token；验证失败直接 401，且**只记形态不记原值**。
+- `_acc["token"]` 只存 client 部分 → ACCESS 日志、`_combo_key` 账本、status 的
+  token 标注均不会被 admin 部分污染（否则 status 的 `forbidden_reference_token`
+  守卫会命中并抛 `StatusReferenceConflict`）。
+- `admin_token` 未配置 + 开关 `true` → fail-closed 401，不静默放行。
+- 非 bool 的开关值（如 `"true"`）在 `_validate_config` 中告警并按 false 处理，
+  避免用户误以为已生效。
+
+**兼容性**：开关缺省关闭，行为与改造前完全一致；裸 `client_token` 照常工作。
+设为 `true` 后，仍用裸 token 的客户端立即 401。配置热重载生效，无需重启。
+
+**运维顺序**：部署代码（`false`）→ 逐个改客户端 → 验证 → 再打开开关。
+
+
 ### status 两段改为按列对齐
 
 供给表与活跃 session 表此前用固定空格拼接，`n=`、`fail=`、`ttft=` 等字段

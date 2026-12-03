@@ -900,6 +900,15 @@ class ConfigStore:
         with self._lock:
             return str(self._config.get("admin_token", ""))
 
+    def get_require_ingress_secret(self) -> bool:
+        """可选顶层开关 require_ingress_secret，缺省 False（兼容裸 client_token）。
+
+        True 时入站 token 必须是 ``<admin_token>-<client_token>``，裸 token 一律
+        401。默认关闭，由运维在全部客户端改完配置后自行打开。
+        """
+        with self._lock:
+            return self._config.get("require_ingress_secret") is True
+
     def get_upstream_timeout(self) -> int:
         with self._lock:
             return int(self._config.get("upstream_timeout_seconds", _UPSTREAM_TIMEOUT_DEFAULT))
@@ -1090,6 +1099,12 @@ class ConfigStore:
             if invalid:
                 log.warning("config.validate: strategy=%s route_pool has invalid route_ids=%s",
                             ct, invalid)
+        # 安全开关只认 bool：写成 "true"/1 会在 getter 的 `is True` 下静默失效，
+        # 用户误以为已强制凭证。非 bool 显式告警（热重载路径仅告警不拒绝）。
+        _ris = self._config.get("require_ingress_secret")
+        if _ris is not None and _ris is not True and _ris is not False:
+            log.warning("config.validate: require_ingress_secret must be a boolean, "
+                        "got %s; treated as false", type(_ris).__name__)
         self._validate_cooldown_rules(self._config.get("cooldown_rules", []), "top")
         self._validate_body_error_rules(self._config.get("body_error_rules", []))
         # supply 层扩展字段校验（extra_headers / system_inject / appkey_file）：
@@ -1455,6 +1470,30 @@ def extract_client_token(headers) -> str:
     if auth_header[:7].lower() == "bearer ":
         return auth_header[7:].strip()
     return (headers.get("x-api-key", "") or "").strip()
+
+
+def split_ingress_token(raw: str, admin_token: str, require_secret: bool) -> str | None:
+    """入站 token 归一为 client_token；验证失败返回 None。
+
+    形态 ``<admin_token>-<client_token>``。用前缀精确比对而非 split('-')，
+    使 admin_token 自身含 '-' 时也不产生歧义。
+
+    - admin_token 已配置且前缀匹配 → 返回其后的 client 部分（空串视为失败）。
+    - require_secret=True 时，非复合串一律返回 None（裸 token 被拒）。
+    - require_secret=False（缺省）时，非复合串原样返回，保持历史行为。
+    - admin_token 为空且 require_secret=True → 返回 None（fail-closed，
+      不因缺少 admin_token 而静默放行）。
+    """
+    if not isinstance(raw, str):
+        return None
+    if admin_token:
+        prefix = admin_token + "-"
+        if len(raw) >= len(prefix) and hmac.compare_digest(raw[:len(prefix)], prefix):
+            client = raw[len(prefix):]
+            return client or None
+    if require_secret:
+        return None
+    return raw or None
 
 
 def extract_session_key(body_json):
@@ -2549,11 +2588,35 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         raw_body = self.rfile.read(content_length) if content_length > 0 else b""
 
         # 2. client_token（Authorization: Bearer 优先，回退 x-api-key，见 extract_client_token 注释）
-        token = extract_client_token(self.headers)
+        #    可选：入站凭证形如 ``<admin_token>-<client_token>``（require_ingress_secret），
+        #    验证后只保留 client 部分——admin 部分绝不进入 _acc/日志/账本。
+        raw_token = extract_client_token(self.headers)
+        # getattr 容忍：直接构造的测试 handler 可能没有完整 ConfigStore
+        # （同 get_body_error_rules / stream_health_store 的既有先例）。
+        # 缺少 require_ingress_secret → False（缺省关闭），不影响生产路径。
+        _admin = getattr(cs, "get_admin_token", None)
+        _require = getattr(cs, "get_require_ingress_secret", None)
+        token = split_ingress_token(
+            raw_token,
+            _admin() if callable(_admin) else "",
+            _require() is True if callable(_require) else False)
+        if token is None:
+            # 拒绝时 body 尚未解析，source/operation 只能按 path 判定；补进 _acc
+            # 让 ACCESS 行仍能定位是哪个端点被拒。原值绝不记录（可能含 admin_token）。
+            rejected_source = detect_source(self.path, None)
+            self._acc["source"] = rejected_source
+            self._acc["operation"] = detect_operation(self.path)
+            log.warning("ingress auth rejected: source=%s reason=%s",
+                        rejected_source,
+                        "missing" if not raw_token else "shape_or_secret_mismatch")
+            self._acc["final_error"] = "ingress token rejected"
+            self._write_buffered_response(
+                401, [], error_body_for_source(rejected_source, 401, "unauthorized"))
+            return
         # client_token 只是路由查表键（无密钥校验语义，见 extract_client_token），记全名。
         # 历史行的尾4位值不做迁移/反查：旧行滚动消失，跨协议聚合段只认带 operation
         # 字段的新格式行（存量行均无 operation，不受混合期影响）。
-        self._acc["token"] = token or ""
+        self._acc["token"] = token
 
         # 3. 解析 body 拿 model
         body_json: dict[str, Any] | None = None
@@ -2650,6 +2713,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             sidecar.touch(strategy.get("client_token", ""), session_key)
 
         if not route_candidates:
+            # 只记已归一化后的 client 部分（此时 admin 前缀已被剥离）。
             log.warning("no strategy/route matched: token=%s source=%s",
                         token or "", source)
             self._acc["final_error"] = "no strategy or route matched"
