@@ -19,7 +19,7 @@ version: 0.16
 | **档位路由** | 请求模型只认 `claude-{fable,opus,sonnet,haiku}` 四档，实际上游模型由供给决定（可跨厂商） |
 | **协议转换** | Anthropic ↔ Responses ↔ Chat 双向转换，客户端协议与上游协议解耦 |
 | **故障切换** | 供给按顺序尝试；命中冷却规则即标记坏供给并换下一个，坏供给在 `status` 里可见 |
-| **正文错误识别** | 上游 200 但正文是"限流/额度/模型不存在"等语义错误 → 按虚拟错误码冷却，不当作成功 |
+| **正文错误识别** | 上游 200 但正文是"限流/额度/模型不存在"等语义错误 → 按虚拟错误码冷却，不当作成功。`catpaw-ide` 可开 `sniff_body_error` 做延迟提交，额度耗尽也能静默换供（见 [CONFIG](docs/CONFIG.md#sniff_body_error额度耗尽也能静默换供)） |
 | **effort 映射** | 客户端档位按**相对排名**映射到上游档位，不同供应商档位数量不一致也不会错位 |
 | **用量观测** | 每请求一条 ACCESS 日志 + 独立 token 账本，可按天/月统计；`status` 汇总**每条在用供给的近 30min 成功率、首 token 中位数、输出 tps、失败码**，以及活跃会话 |
 | **四类上游接入** | ① 标准 HTTP-Anthropic（自带 url/appkey）② 标准 HTTP-Responses ③ `catpaw-cli`（mcli 网关）④ `catpaw-ide`（CatPaw IDE，凭据由 mtsso_keeper 的认证脚本产出）；标准 HTTP-Chat 仅作出站路径 |
