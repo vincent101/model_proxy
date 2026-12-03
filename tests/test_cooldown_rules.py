@@ -463,3 +463,114 @@ class TestResolveCooldownSeconds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTomorrowSymbol(unittest.TestCase):
+    """cooldown_seconds 的符号值 "tomorrow" 与严格的加载期校验。"""
+
+    def test_seconds_until_tomorrow_three_phases(self):
+        from core.server import _seconds_until_tomorrow
+        from datetime import datetime, timezone, timedelta
+        CST = timezone(timedelta(hours=8))
+        # 14:02 → 次日 00:01
+        self.assertEqual(_seconds_until_tomorrow(datetime(2026, 12, 3, 14, 2, tzinfo=CST)),
+                         9 * 3600 + 59 * 60)
+        # 23:59 → 次日 00:01（仅 2 分钟）
+        self.assertEqual(_seconds_until_tomorrow(datetime(2026, 12, 3, 23, 59, tzinfo=CST)), 120)
+        # 00:00:30 → 次日 00:01（近一整天）
+        self.assertEqual(_seconds_until_tomorrow(datetime(2026, 12, 3, 0, 0, 30, tzinfo=CST)),
+                         86400 - 30 + 60)
+
+    def test_seconds_until_tomorrow_never_zero(self):
+        """恰好 00:01:00 时也要返回正数（不可为 0 导致冷却失效）。"""
+        from core.server import _seconds_until_tomorrow
+        from datetime import datetime, timezone, timedelta
+        CST = timezone(timedelta(hours=8))
+        self.assertEqual(_seconds_until_tomorrow(datetime(2026, 12, 3, 0, 1, tzinfo=CST)), 86400)
+
+    def test_tomorrow_resolves_to_seconds(self):
+        from core.server import _seconds_until_tomorrow
+        cs = _FakeCS([{"errorcode": ["run_out_limit"], "cooldown_seconds": "tomorrow"}])
+        got = resolve_cooldown_seconds("run_out_limit", cs)
+        self.assertIsNotNone(got)
+        # 与直接换算的结果相差不超过 1 秒（两次取时的微小间隔）
+        self.assertLessEqual(abs(got - _seconds_until_tomorrow()), 1)
+
+    def test_tomorrow_symbol_is_literal_lowercase(self):
+        """只认精确的 "tomorrow"；大小写/拼写错误由加载期校验拒绝。"""
+        from core.server import TOMORROW
+        self.assertEqual(TOMORROW, "tomorrow")
+        for bad in ("Tomorrow", "TOMORROW", "tomorow", "tomorrow ", " tomorrow"):
+            cs = _FakeCS([{"errorcode": ["x"], "cooldown_seconds": bad}])
+            with self.assertRaises((TypeError, ValueError)):
+                resolve_cooldown_seconds("x", cs)
+
+
+class TestCooldownRulesValidation(unittest.TestCase):
+    """非法 cooldown_seconds 拒绝加载（旧配置继续生效），不再静默跳过。"""
+
+    def _store(self, rules):
+        import json as _json
+        import tempfile
+        cfg = {"admin_token": "x" * 32,
+               "listen": {"host": "127.0.0.1", "port": 18899},
+               "cooldown_rules": rules, "supplies": [], "routes": [], "strategies": []}
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(cfg, f)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_valid_values_accepted(self):
+        from core.server import ConfigStore
+        for rules in ([{"errorcode": [429], "cooldown_seconds": 60}],
+                      [{"errorcode": ["run_out_limit"], "cooldown_seconds": "tomorrow"}],
+                      [{"errorcode": [429], "cooldown_seconds": "tomorrow"},
+                       {"errorcode": ["run_out_limit"], "cooldown_seconds": 21600}]):
+            with self.subTest(rules=rules):
+                ConfigStore(self._store(rules))   # 不抛异常
+
+    def test_invalid_values_rejected_with_path(self):
+        from core.server import ConfigStore, ConfigFieldError
+        bad_values = ["tomorow", "Tomorrow", "tomorrow ", 0, -5, None, True]
+        for value in bad_values:
+            rule = {"errorcode": [429]}
+            if value is not None:
+                rule["cooldown_seconds"] = value
+            with self.subTest(value=value):
+                with self.assertRaises(ConfigFieldError) as caught:
+                    ConfigStore(self._store([{"errorcode": [401], "cooldown_seconds": 60}, rule]))
+                self.assertEqual(caught.exception.path, "top.cooldown_rules[1].cooldown_seconds")
+
+    def test_config_field_error_carries_no_value(self):
+        """异常只带路径，绝不带配置值（值可能含凭据）。"""
+        from core.server import ConfigStore, ConfigFieldError
+        secret = "SHOULD-NOT-LEAK-IN-ERROR"
+        rule = {"errorcode": [429], "cooldown_seconds": secret}
+        with self.assertRaises(ConfigFieldError) as caught:
+            ConfigStore(self._store([rule]))
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertNotIn(secret, caught.exception.path)
+
+    def test_rejected_reload_keeps_previous_config(self):
+        """热重载遇非法值：拒绝并保留旧配置（不切换）。"""
+        import time as _time
+        import json as _json
+        from core.server import ConfigStore
+        path = self._store([{"errorcode": ["run_out_limit"], "cooldown_seconds": 60}])
+        cs = ConfigStore(path)
+        self.assertEqual(cs.get_cooldown_rules()[0]["cooldown_seconds"], 60)
+
+        _time.sleep(0.01)
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump({"admin_token": "x" * 32,
+                        "listen": {"host": "127.0.0.1", "port": 18899},
+                        "cooldown_rules": [{"errorcode": ["run_out_limit"],
+                                            "cooldown_seconds": "tomorow"}],
+                        "supplies": [], "routes": [], "strategies": []}, f)
+        outcome = cs.reload_detailed()
+        self.assertFalse(outcome.loaded)
+        self.assertEqual(outcome.error, "config_rejected")
+        # 旧配置仍在内存中生效
+        self.assertEqual(cs.get_cooldown_rules()[0]["cooldown_seconds"], 60)

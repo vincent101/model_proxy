@@ -8,6 +8,12 @@
   "cooldown_rules": [
     {
       "errorcode": [
+        "run_out_limit"
+      ],
+      "cooldown_seconds": "tomorrow"
+    },
+    {
+      "errorcode": [
         429,
         500,
         502,

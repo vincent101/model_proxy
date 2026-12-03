@@ -398,6 +398,36 @@ class IsolatedMacControlTests(unittest.TestCase):
                 self.assertEqual(self.out.getvalue(), '')
                 action.assert_called_once_with(self.auth)
 
+    def test_config_field_path_is_exposed_but_anything_else_is_not(self):
+        """只有合法的配置字段路径会展示；其余 detail 一律挡掉（可能含路径/凭据）。"""
+        from core.discovery import PreflightError
+        base = ('Error: restart: identity or configuration unavailable'
+                ' (config_unverified)')
+        cases = [
+            # (detail, 期望附加片段)
+            ('invalid field: top.cooldown_rules[0].cooldown_seconds',
+             '; top.cooldown_rules[0].cooldown_seconds'),
+            ('invalid field: cooldown_rules[2].cooldown_seconds',
+             '; cooldown_rules[2].cooldown_seconds'),
+            ('invalid field: /Users/x/secret', ''),
+            ('invalid field: abc token=SECRET', ''),
+            ('invalid field: a-b', ''),
+            ('invalid field: ', ''),
+            ('some other detail', ''),
+            (None, ''),
+        ]
+        for detail, expected in cases:
+            with self.subTest(detail=detail):
+                self.err.seek(0)
+                self.err.truncate()
+                action = mock.Mock(side_effect=PreflightError(
+                    'config_unverified', 'fake message', detail=detail))
+                self.assertEqual(self.control._run('restart', action), 1)
+                self.assertEqual(self.err.getvalue(),
+                                 f'{base}{expected}; outcome may be unknown.\n')
+                self.assertNotIn('fake message', self.err.getvalue())
+                self.assertNotIn('SECRET', self.err.getvalue())
+
     def test_lock_error_codes_are_fixed_and_sensitive_evidence_is_redacted(self):
         codes = ('preflight_changed', 'preflight_failed', 'identity_changed',
                  'identity_unknown', 'lock_conflict', 'access_unverified', 'lock_order',

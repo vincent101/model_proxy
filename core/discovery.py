@@ -20,9 +20,12 @@ from core.runtime_paths import PATH_KEYS
 class PreflightError(RuntimeError):
     """A path conflict, unstable path, or unprovable filesystem identity."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, detail: str | None = None):
         super().__init__(message)
         self.code = code
+        # 可选的、已由调用方确认安全的附加信息（如配置字段路径）。
+        # message 本身可能含路径/凭据，永远不对外输出。
+        self.detail = detail
 
 
 @dataclass(frozen=True)
