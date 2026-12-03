@@ -261,8 +261,8 @@
       "default_reasoning_summary": "auto",
       "web_search_tool_type": "text",
       "supports_image_detail_original": false,
-      "context_window": 200000,
-      "max_context_window": 200000,
+      "context_window": 1000000,
+      "max_context_window": 1000000,
       "auto_compact_token_limit": null,
       "input_modalities": [
         "text"
