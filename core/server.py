@@ -2580,6 +2580,10 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 self._write_buffered_response(
                     502, [], error_body_for_source("anthropic", 502, "invalid count_tokens response"))
                 return
+            # count_tokens 是真实上游调用（计费），其 input_tokens 就是本次请求的
+            # 输入规模；不记账会让这类请求在 stats 里完全隐形。
+            # output 恒为 0（该端点不生成），故只记 input。
+            self._acc["usage_in"] = parsed["input_tokens"]
             self._write_buffered_response(status, resp_headers, resp_body)
             return
         if self._acc["attempts"]:

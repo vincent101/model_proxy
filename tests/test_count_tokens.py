@@ -97,6 +97,31 @@ class TestCountTokens(unittest.TestCase):
         sent = json.loads(call.call_args.args[0].data)
         self.assertNotIn("stream", sent)
         self.assertEqual(sent["model"], "m")
+        # count_tokens 是真实上游调用（计费），其返回的 input_tokens 必须入账，
+        # 否则这类请求在 stats 里完全隐形（output 恒为 0，该端点不生成）。
+        self.assertEqual(h._acc["usage_in"], 3)
+        self.assertEqual(h._acc["usage_out"], 0)
+
+    def test_count_tokens_records_reported_input_tokens(self):
+        """上游报告的 input_tokens 原样入账，不做估算或改写。"""
+        supplies = [{"id": "s1", "protocol": "anthropic",
+                     "url": "https://x/v1/messages", "appkey": "k", "target_model": "m"}]
+        h, _ = self._handler(supplies)
+        with patch("core.server.urllib.request.urlopen",
+                   return_value=FakeResponse(b'{"input_tokens": 123456}')):
+            h._forward("POST")
+        self.assertEqual(h.responses[0][0], 200)
+        self.assertEqual(h._acc["usage_in"], 123456)
+
+    def test_invalid_response_does_not_set_usage(self):
+        """响应非法时不留下伪造的 usage。"""
+        supplies = [{"id": "s1", "protocol": "anthropic",
+                     "url": "https://x/v1/messages", "appkey": "k", "target_model": "m"}]
+        h, _ = self._handler(supplies)
+        with patch("core.server.urllib.request.urlopen", return_value=FakeResponse(b'{}')):
+            h._forward("POST")
+        self.assertEqual(h.responses[0][0], 502)
+        self.assertEqual(h._acc["usage_in"], 0)
 
     @staticmethod
     def _http_error(status, body, content_type="application/json"):
