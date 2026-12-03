@@ -153,13 +153,21 @@ supply **只声明差异**：
 
 - 样例：`config/provider_settings.example.json`；实际文件 `config/provider_settings.json`
   不入 Git（机器相关），首次需要改路径时复制样例再改。
-- 解析优先级：**supply 字段 > `provider_settings.json` 段 > 模块默认值**。
-  多账号/多桥库并存时才在单条 supply 上写覆盖。
+- 解析优先级（**仅 `credential_file`**）：supply 字段 > `provider_settings.json` 段 > 模块默认值。
+  多账号并存时才在单条 supply 上写覆盖。`bridge_lib` 已被排除，见下。
 - 按 `(mtime, size)` 缓存，改文件后下一次请求即生效，**不需要重启**（路径变更与主配置
   reload 解耦）。
 - **`bridge_lib` 不接受配置**：文件名后缀由平台决定（macOS `.dylib` / Windows `.dll` / Linux `.so`），
-  路径按优先级探测 `core/providers/catpaw_ide/go/dist/` → `~/.local/lib/`，取第一个存在的。
-  把桥库放到这两处之一即可；自定义位置的需求通过移动文件满足，不需要改配置。
+  路径按优先级探测，取第一个存在的：
+
+  | 顺序 | 位置 | 性质 |
+  |---|---|---|
+  | 1 | `core/providers/catpaw_ide/go/dist/` | `go build` 输出目录 / CI artifact 解压处（`.gitignore`，重新 clone 后不存在） |
+  | 2 | `~/.local/lib/` | 用户级安装位置 |
+
+  **生产建议只放 `~/.local/lib/`**；`go/dist/` 留给本地开发构建。两处都有且版本不同时
+  以 `go/dist/` 为准——这是有意的（本地构建即生效），但意味着残留的旧构建会覆盖已安装的新版。
+  自定义位置的需求通过移动文件满足，不需要改配置。
   这只是桥库路径，不代表 IDE 登录与凭据写盘已在 Windows 验收。
 
 #### `sniff_body_error`：额度耗尽也能静默换供

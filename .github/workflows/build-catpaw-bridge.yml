@@ -9,7 +9,9 @@
 #   linux  → libcatpaw_bridge.so
 #
 # 用法：Actions → build-catpaw-bridge → Run workflow，下载对应平台的 artifact，
-# 放到 provider_settings.json 里 bridge_lib 指向的位置（默认 ~/.local/lib/）。
+# 放到下面任一处（代码按序探测，无需配置）：
+#   ~/.local/lib/                                  ← 生产/安装位置，推荐
+#   core/providers/catpaw_ide/go/dist/              ← 本地构建目录
 
 name: build-catpaw-bridge
 
