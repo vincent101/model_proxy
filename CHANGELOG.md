@@ -2,6 +2,34 @@
 
 ## 未发布
 
+### 修复 Anthropic 链路的输入 token 记账严重偏低
+
+**问题**：Anthropic 协议的 `input_tokens` **不含缓存部分**——缓存命中与写入是
+两条独立计费项（`cache_read_input_tokens` / `cache_creation_input_tokens`）。
+代码只读 `input_tokens`，长会话几乎全命中缓存时，统计到的输入量接近 0。
+实测 2026-12-03 有 879 个请求全部记为 `usage_in=3`，而同期 `usage_out` 正常
+（83~119）；凌晨 880 次请求实际烧完了上游额度，stats 却显示用量极小。
+
+**口径**：不区分是否缓存，统一计入输入（用户确认）。
+
+**改法**：新增 `_anthropic_input_total()`，把 `input_tokens` +
+`cache_creation_input_tokens` + `cache_read_input_tokens` 合并为总输入量。
+覆盖四条取值路径：
+
+| 路径 | 位置 |
+|---|---|
+| passthrough 流式（按 source 分流） | `translate.py` `PassthroughTerminalTracker._usage` |
+| a2r 流式 | `translate.py` `AnthropicToResponsesStreamAdapter._absorb_token_counts` |
+| r2a 非流式 | `translate.py` `_anthropic_usage_to_responses` |
+| passthrough 非流式 | `server.py` `_forward` 内 `target == "anthropic"` 分支 |
+
+**Responses / Chat 协议不动**：它们的 `input_tokens` / `prompt_tokens` 已是总量
+（`cached_tokens` 是子集），再加缓存会重复计数。
+
+**账本结构不变**：仍是 `usage_in` / `usage_out` 两个字段，无 schema 迁移。
+历史数据口径与新增数据不一致（历史偏低），对比跨该日期时需注意。
+
+
 ### cooldown_seconds 支持符号值 "tomorrow"
 
 **问题**：额度类错误（`run_out_limit`）的额度按自然日重置，但冷却只能配固定秒数。

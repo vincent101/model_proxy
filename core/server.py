@@ -3328,8 +3328,16 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     try:
                         _pj = json.loads(resp_body) or {}
                         _pu = _pj.get("usage") or {}
-                        self._acc["usage_in"] = _pu.get(
-                            "input_tokens", _pu.get("prompt_tokens", 0)) or 0
+                        # Anthropic 的 input_tokens 不含缓存，须合并 cache_* 才是真实
+                        # 输入量；responses/chat 的 input_tokens/prompt_tokens 已是总量。
+                        if target == "anthropic":
+                            _total_in = pt._anthropic_input_total(_pu)
+                            self._acc["usage_in"] = (
+                                _total_in if _total_in is not None
+                                else (_pu.get("input_tokens") or 0))
+                        else:
+                            self._acc["usage_in"] = _pu.get(
+                                "input_tokens", _pu.get("prompt_tokens", 0)) or 0
                         self._acc["usage_out"] = _pu.get(
                             "output_tokens", _pu.get("completion_tokens", 0)) or 0
                         _st = _pj.get("stop_reason") or ""
