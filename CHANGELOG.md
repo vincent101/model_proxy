@@ -2,6 +2,29 @@
 
 ## 未发布
 
+### bridge_lib 改为按平台自动探测，不再可配
+
+**问题**：桥库路径此前可在 supply 或 `provider_settings.json` 里指定，但它其实
+不存在"每台机器不同"的差异——文件名后缀由平台决定（`.dylib`/`.dll`/`.so`），
+路径也只有标准位置两处。多一层配置只增加误配面。
+
+**改法**：
+
+- `settings.bridge_lib_candidates()`：按优先级返回
+  `core/providers/catpaw_ide/go/dist/` → `~/.local/lib/`，文件名后缀按
+  `sys.platform` 选择；`default_bridge_lib()` 返回第一个存在的，都不存在时返回
+  用户级标准位置（错误信息因此指向该放的地方）。
+- `catpaw_ide.resolve_paths()`：`bridge_lib` 不再读 supply 或配置文件。
+- `validate_supply_ext()`：supply 上写 `bridge_lib` 直接拒绝加载，提示改为放到
+  探测位置。
+
+**保留可配**：`credential_file` 仍支持三层优先级（supply > `provider_settings.json`
+> 模块默认）——凭据由 mtsso_keeper 写入，换机器时路径确实可能不同。
+
+**兼容性破坏**：此前在 supply 或 `provider_settings.json` 里写了 `bridge_lib` 的
+配置会加载失败。迁移方式：删掉该字段，把桥库文件放到 `go/dist/` 或 `~/.local/lib/`。
+
+
 ### catpaw-ide 额度耗尽可静默换供（延迟提交 + 正文嗅探）
 
 **问题**：CatPaw IDE 在上游额度耗尽时返回 **HTTP 200 + 结构完整的正常消息流**，

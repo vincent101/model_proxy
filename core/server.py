@@ -1942,13 +1942,18 @@ def validate_supply_ext(supply: dict) -> None:
         if supply.get("extra_headers") or supply.get("system_inject"):
             raise ValueError(
                 f"supply {sid}: catpaw-ide 不支持 extra_headers/system_inject")
-        # credential_file / bridge_lib 不是必填：模块有默认值，换机器改
-        # config/provider_settings.json 即可（supply 上写了则作为最高优先级覆盖）。
-        # 这里只校验类型，避免 pathlib/ctypes 收到非字符串。
-        for _key in ("credential_file", "bridge_lib"):
-            _val = supply.get(_key)
-            if _val is not None and not isinstance(_val, str):
-                raise ValueError(f"supply {sid}: {_key} 必须为字符串")
+        # bridge_lib 不接受配置：文件名后缀由平台决定、路径在标准位置自动探测
+        # （仓库 go/dist → ~/.local/lib）。写了说明配置有误，拒绝加载。
+        if supply.get("bridge_lib"):
+            raise ValueError(
+                f"supply {sid}: catpaw-ide 不支持 bridge_lib"
+                "（桥库按平台自动探测：core/providers/catpaw_ide/go/dist/ 或 ~/.local/lib/）")
+        # credential_file 不是必填：模块有默认值，换机器改
+        # config/provider_settings.json 的 catpaw-ide 段即可。
+        # 这里只校验类型，避免 pathlib 收到非字符串。
+        _val = supply.get("credential_file")
+        if _val is not None and not isinstance(_val, str):
+            raise ValueError(f"supply {sid}: credential_file 必须为字符串")
         return
 
     # ---- legacy：原有校验逐字保留 ----

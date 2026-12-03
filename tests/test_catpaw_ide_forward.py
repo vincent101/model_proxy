@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core.providers import catpaw_ide  # noqa: E402
 from core.server import ModelProxyHandler  # noqa: E402
 # ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -100,8 +101,16 @@ class _Sidecar:
         pass
 
 
+# 测试构建的桥库路径；由 setUpClass 赋值，_handler 通过 patch 注入
+_TEST_LIB = {"path": None}
+
+
 def _handler(supplies, tier, body, cooldown, body_error_rules=None,
              cooldown_rules=None):
+    # bridge_lib 已不可配（按平台自动探测），测试用它把探测结果指向测试构建产物
+    if _TEST_LIB["path"]:
+        patch.object(catpaw_ide, "default_bridge_lib",
+                     return_value=_TEST_LIB["path"]).start()
     ns = SimpleNamespace(
         config_store=_Config(supplies, tier, body_error_rules, cooldown_rules),
         cooldown_store=cooldown,
@@ -155,15 +164,16 @@ class TestIdeForward(unittest.TestCase):
         subprocess.run(["go", "build", "-tags", "pocfake", "-buildmode",
                         "c-shared", "-o", str(cls.lib), "./cmd/native"],
                        cwd=str(GO_DIR), check=True, capture_output=True)
+        _TEST_LIB["path"] = str(cls.lib)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def _ide_supply(self):
+        # bridge_lib 不再是 supply 字段（按平台自动探测），测试用 patch 注入
         return {"id": "ide1", "protocol": "catpaw-ide",
-                "credential_file": _cred(self.tmp),
-                "bridge_lib": str(self.lib), "target_model": "gpt-6.2-sol"}
+                "credential_file": _cred(self.tmp), "target_model": "gpt-6.2-sol"}
 
     def test_stream_writes_anthropic_sse(self):
         cd = _Cooldown()
