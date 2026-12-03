@@ -380,6 +380,7 @@ ls ~/.config/mcopilot-cli/.config.yaml
 | 字段 | 类型 | 必填 | 语义 |
 |---|---|---|---|
 | `admin_token` | string | 必填 | 控制 API 鉴权，供 `X-Proxy-Admin-Token` 请求头校验 |
+| `require_ingress_secret` | bool | 可选，缺省 `false` | `true` 时入站 token 必须是 `<admin_token>-<client_token>`（见[入站凭证](#入站凭证可选)）；`false` 时兼容裸 `client_token`。只认 bool，其他类型告警并按 false 处理 |
 | `cooldown_rules` | array | 可选 | 按错误码首条匹配的冷却规则；未配置或未匹配不按此规则切换供给 |
 | `upstream_timeout_seconds` | number | 可选 | 上游请求超时（秒），缺省 1800（30min，对齐 API_TIMEOUT_MS） |
 | `budget_retry` | object | 可选 | ④b 输出预算自动放大重试：`{"enabled": true, "max_retries": 5}`，缺省全开；封顶 131072 硬编码不暴露；无 per-supply 维度 |
@@ -398,6 +399,34 @@ ls ~/.config/mcopilot-cli/.config.yaml
 `errorcode` 为非空数组（HTTP 状态码或非空字符串），`cooldown_seconds` 为正整数；按顺序首条匹配，空数组不是兜底。正文错误须先由 `body_error_rules` 识别，其错误码也须匹配冷却规则才能触发相应冷却和切换。**正文识别对 `200` 正常响应与上游非 2xx 错误体同样生效**：非 2xx 命中规则时优先按规则里的虚拟 `errorcode` 取冷却时长，未命中才回落 HTTP 状态码——例如把「模型未在账号目录」这类确定性错误配成 6 小时冷却，避免按 400 的 5 秒冷却反复重试同一坏供给。实际切换还取决于 route 的 `failover` 和可用供给。供给级 `cooldown_seconds` 和旧顶层 `default_cooldown_seconds` 不参与当前规则。
 
 完整样例见 [配置样例](../config/model_proxy_config.example.json)。
+
+### 入站凭证（可选）
+
+默认情况下，代理主路径的 `client_token` **只是路由查表键**：它决定用哪条 strategy，
+**不做密钥校验**。因此任何能访问到端口的客户端，只要猜到 `cc` / `cdx` 这类值就能
+使用本机配置的上游额度。这依赖「端口只对本机/可信网络开放」这一前提。
+
+`require_ingress_secret` 为 `true` 时启用复合凭证：
+
+```
+Authorization: Bearer <admin_token>-<client_token>
+# 或
+x-api-key: <admin_token>-<client_token>
+```
+
+- 服务端用**前缀精确比对**剥离 `<admin_token>-`，只把剩余部分当作 `client_token` 查表；
+  admin 部分不进入日志、账本或任何出站请求。
+- 验证失败统一返回 `401 unauthorized`，日志只记形态（`missing` / `shape_or_secret_mismatch`），
+  不记原值。
+- `client_token` 自身含 `-` 不受影响（如 `<admin_token>-cc-pro` → `cc-pro`）。
+- `admin_token` 未配置而开关为 `true` → fail-closed，全部入站请求 401。
+- 该开关**只认布尔值**；写成 `"true"` / `1` 会告警并按 `false` 处理（避免误以为已生效）。
+
+**启用顺序建议**：先部署支持复合凭证的版本（开关保持 `false`，行为不变）→ 逐个把客户端
+改成 `<admin_token>-<client_token>` 并验证 → 最后打开开关。开关随配置热重载生效，**不需要重启**。
+
+> 注意：该机制的安全强度完全取决于 `admin_token` 的保密性。若 `admin_token` 曾泄漏，
+> 必须先轮换，否则复合凭证等同于明文传递。
 
 ## 6. protocol 推断规则
 
