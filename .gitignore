@@ -4,14 +4,28 @@
 .model_proxy_totals.json
 .model_proxy_totals.json.corrupt.*
 __pycache__/
+# 业务配置与凭据：永不入库（2026-12-03 曾因 .bak. 只匹配点号，
+# 漏掉 .bak-pre-body-error 形式，导致真实 admin_token + appkey 进入公开仓历史）
 config/model_proxy_config.json
-config/model_proxy_config.json.bak.*
-config/session_overrides.json
-config/provider_settings.json
-config/session_overrides.json.tmp*
-.pytest_cache/
-.DS_Store
+config/model_proxy_config.json.bak*
 config/model_proxy_config.json.bk*
+config/model_proxy_config.json.*
+config/session_overrides.json
+config/session_overrides.json.*
+config/provider_settings.json
+config/provider_settings.json.*
+config/*.bak
+config/*.bak*
+config/*.bk*
+config/*.orig
+config/*.rej
+config/*.tmp*
+# 兜底：任何包含凭据的本地配置副本（保守，宁多勿漏）
+*.local.json
+*.secret.json
+.DS_Store
+__pycache__/
+.pytest_cache/
 
 # Fixed discovery state (private runtime data)
 .model_proxy_runtime/
