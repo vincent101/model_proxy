@@ -82,6 +82,21 @@ PASSTHROUGH 流式响应。`legacy_http` 不需要开启（额度不足时返回
 **归属**：这是 provider 的行为特征（该上游用什么方式表达错误），不是单条 supply
 的差异，因此配置在 `provider_settings.json` 而非主配置的 supply 上。
 
+**修复（同日）**：初版在**首个 chunk** 判定「未命中」就无条件提交响应头。真实上游
+是分块流式——`message_start` 先到（此时文本为空，必然未命中），额度文案在随后的
+`text_delta` 才出现，因此 sniff 在线上从未命中（`response_committed=1` 且无
+`sniff hit` 日志）。改为**三态判定**：
+
+| verdict | 含义 |
+|---|---|
+| `hit` | 命中正文错误 → 冷却 + 换供给（响应头未发） |
+| `pass` | 确定正常 → 提交响应头 |
+| `wait` | 还不能判定（如刚收到 message_start）→ 继续缓冲 |
+
+放行条件除原有的「出现 tool/thinking」「正文 ≥200 字符」「缓冲 ≥256 KB」外，
+新增**时间兜底 1.5 秒**——避免短回复等到 EOF 才交出首字节。
+新增 `TestSniffChunkedStreaming` 三个用例，按 `\n\n` 拆事件模拟真实分块到达。
+
 
 ### 修复 Anthropic 链路的输入 token 记账严重偏低
 

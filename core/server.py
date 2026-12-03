@@ -3969,6 +3969,10 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
     _SNIFF_TEXT_CHARS = 200
     # 兜底：上游不吐文本（纯工具调用等）时，累积原始字节超过此值即放行。
     _SNIFF_MAX_BYTES = 256 * 1024
+    # 兜底：开始缓冲后最多等这么久仍未判定就放行。真实上游是分块流式，
+    # 首个 chunk 往往只含 message_start（无文本），必须继续读到文本出现为止；
+    # 但没有上限会让短回复等到 EOF 才交出首字节，故设时间上限。
+    _SNIFF_MAX_WAIT_MS = 1500
 
     def _write_streaming_response(self, status: int, headers: list[tuple[str, str]], resp,
                                   source: str = "", sniff: bool = False) -> str | None:
@@ -3987,6 +3991,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         pending: list[bytes] = []
         pending_bytes = 0
         committed = not sniff
+        sniff_started = time.monotonic()
+        now_ms = lambda: (time.monotonic() - sniff_started) * 1000  # noqa: E731
 
         def _commit():
             """补发响应头，然后按序吐出已缓冲字节。"""
@@ -4005,23 +4011,35 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             pending.clear()
             committed = True
 
-        def _sniff_verdict() -> str | None:
-            """命中则返回 errorcode；None 表示尚不能判定（继续缓冲）。"""
+        def _sniff_verdict() -> tuple[str, str | None]:
+            """返回 (verdict, code)：verdict ∈ {"hit", "pass", "wait"}。
+
+            - "hit"  → 命中正文错误，调用方应冷却并换供给（响应头尚未发出）
+            - "pass" → 确定是正常回复，可以提交响应头
+            - "wait" → 还不能判定（如刚收到 message_start、文本尚未到达），继续缓冲
+            """
             if observer is None:
-                return None
+                return "pass", None
             rules = cs.get_body_error_rules() if hasattr(self, "server") else []
             if not rules:
-                return None
+                return "pass", None
             text, text_len, saw = observer.body_text_state()
             if saw:
                 # 出现 tool_use/thinking 块 → 正常回复，立即放行
-                return None
+                return "pass", None
             if text_len >= self._SNIFF_TEXT_CHARS:
-                return None       # 累积足够仍未命中 → 放行（match 不会命中超长文本）
+                return "pass", None   # 累积足够仍未命中（match 不命中超长文本）
             if pending_bytes >= self._SNIFF_MAX_BYTES:
-                return None       # 兜底放行
-            return match_body_error(text, rules, saw_tool_or_thinking=saw,
+                return "pass", None   # 字节兜底
+            if now_ms() - sniff_started >= self._SNIFF_MAX_WAIT_MS:
+                return "pass", None   # 时间兜底
+            code = match_body_error(text, rules, saw_tool_or_thinking=saw,
                                     text_len=text_len)
+            if code:
+                return "hit", code
+            # 没命中：文本尚未到达就继续等（关键——不能在这里放行，
+            # 否则分块流式的首块 message_start 会把响应提前提交）。
+            return "wait", None
 
         cs = getattr(getattr(self, "server", None), "config_store", None)
         if hasattr(self, "_acc"):
@@ -4056,8 +4074,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 pending_bytes += len(chunk)
                 if observer is not None:
                     observer.feed(chunk)
-                hit = _sniff_verdict()
-                if hit:
+                verdict, hit = _sniff_verdict()
+                if verdict == "hit":
                     # 响应头尚未发出，客户端零字节。冷却走统一的 attempt 级幂等
                     # 收口（finally 里的 _maybe_body_error_cooldown 会因同一
                     # attempts 键被跳过，不会重复写账）。
@@ -4068,10 +4086,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     self._apply_body_error_cooldown(hit)
                     resp.close()
                     return hit
-                _commit()
+                if verdict == "pass":
+                    _commit()
+                # "wait" → 继续读下一个 chunk
             if not committed:
                 # 流结束仍未提交（极短回复）：此时才能最终判定。
-                hit = _sniff_verdict()
+                # 用 wait 也不会再有下一个 chunk，故任何非 hit 都直接提交。
+                _verdict, hit = _sniff_verdict()
                 if hit:
                     if hasattr(self, "_acc"):
                         self._acc["response_committed"] = 0
