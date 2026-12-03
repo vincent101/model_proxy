@@ -586,7 +586,7 @@ def _send(h, text, session_id, stream=False):
         "messages": [{"role": "user", "content": text}],
     }).encode()
     h.wfile = io.BytesIO()
-    h.headers = {"Content-Length": str(len(body)), "Authorization": "Bearer cc"}
+    h.headers = {"Content-Length": str(len(body)), "Authorization": "Bearer x-cc"}
     h.rfile = io.BytesIO(body)
     h.path = "/v1/messages"
     h._acc = {

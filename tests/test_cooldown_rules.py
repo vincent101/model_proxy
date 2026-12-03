@@ -34,7 +34,10 @@ from core.server import (  # noqa: E402
     _snapshot_unconfigured_hits,
     _unconfigured_hits,
 )
-from core.thinking_guard import ThinkingStripStore  # noqa: E402  # noqa: E402
+# ingress_auth 是本目录模块；以脚本方式直接 collect 时也需可导入。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ingress_auth import ADMIN_TOKEN, auth_header  # noqa: E402
+from core.thinking_guard import ThinkingStripStore  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +88,10 @@ class _FakeConfig:
 
     def get_strategies(self):
         return self._strategies
+
+    def get_admin_token(self):
+        return ADMIN_TOKEN
+
 
     def get_routes_map(self):
         return self._routes_map
@@ -177,7 +184,7 @@ def _make_handler(server_ns, body=None):
     h = ModelProxyHandler.__new__(ModelProxyHandler)
     h.server = server_ns
     h.path = "/v1/messages"
-    h.headers = {"Authorization": "Bearer tok", "Content-Length": str(len(raw))}
+    h.headers = {"Authorization": f"Bearer {ADMIN_TOKEN}-tok", "Content-Length": str(len(raw))}
     h.rfile = io.BytesIO(raw)
     h.wfile = io.BytesIO()
     h._acc = {

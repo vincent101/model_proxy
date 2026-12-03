@@ -14,6 +14,9 @@ from core.server import ModelProxyHandler
 from core.thinking_guard import ThinkingStripStore
 
 
+ADMIN = "fake-admin-token"
+
+
 class _FakeConfig:
     def __init__(self):
         self.strategies = [{"client_token": "tok", "route_id": "r1"}]
@@ -24,6 +27,9 @@ class _FakeConfig:
 
     def get_strategies(self):
         return self.strategies
+
+    def get_admin_token(self):
+        return ADMIN
 
     def get_routes_map(self):
         return self.routes_map
@@ -85,13 +91,13 @@ class AccessTokenLoggingTest(unittest.TestCase):
 
     def test_long_token_recorded_in_full(self):
         """token=XTEST123 → ACCESS 行 token=XTEST123（不截成尾4位）。"""
-        h = _make_handler({"Authorization": "Bearer XTEST123"})
+        h = _make_handler({"Authorization": f"Bearer {ADMIN}-XTEST123"})
         self.assertIn("token=XTEST123 ", self._access_record(h))
         self.assertEqual(h._acc["token"], "XTEST123")
 
     def test_short_token_not_mangled(self):
         """token=codex → ACCESS 行 token=codex（旧逻辑会显示 odex）。"""
-        h = _make_handler({"x-api-key": "codex"})
+        h = _make_handler({"x-api-key": f"{ADMIN}-codex"})
         self.assertIn("token=codex ", self._access_record(h))
         self.assertEqual(h._acc["token"], "codex")
 

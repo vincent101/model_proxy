@@ -379,8 +379,7 @@ ls ~/.config/mcopilot-cli/.config.yaml
 
 | 字段 | 类型 | 必填 | 语义 |
 |---|---|---|---|
-| `admin_token` | string | 必填 | 控制 API 鉴权，供 `X-Proxy-Admin-Token` 请求头校验 |
-| `require_ingress_secret` | bool | 可选，缺省 `false` | `true` 时入站 token 必须是 `<admin_token>-<client_token>`（见[入站凭证](#入站凭证可选)）；`false` 时兼容裸 `client_token`。只认 bool，其他类型告警并按 false 处理 |
+| `admin_token` | string | 必填 | 控制 API 鉴权（`X-Proxy-Admin-Token` 请求头）；同时是**入站凭证前缀**（见[入站凭证](#入站凭证)） |
 | `cooldown_rules` | array | 可选 | 按错误码首条匹配的冷却规则；未配置或未匹配不按此规则切换供给 |
 | `upstream_timeout_seconds` | number | 可选 | 上游请求超时（秒），缺省 1800（30min，对齐 API_TIMEOUT_MS） |
 | `budget_retry` | object | 可选 | ④b 输出预算自动放大重试：`{"enabled": true, "max_retries": 5}`，缺省全开；封顶 131072 硬编码不暴露；无 per-supply 维度 |
@@ -400,13 +399,12 @@ ls ~/.config/mcopilot-cli/.config.yaml
 
 完整样例见 [配置样例](../config/model_proxy_config.example.json)。
 
-### 入站凭证（可选）
+### 入站凭证
 
-默认情况下，代理主路径的 `client_token` **只是路由查表键**：它决定用哪条 strategy，
-**不做密钥校验**。因此任何能访问到端口的客户端，只要猜到 `cc` / `cdx` 这类值就能
-使用本机配置的上游额度。这依赖「端口只对本机/可信网络开放」这一前提。
+代理主路径的 `client_token` 决定用哪条 strategy。它**本身不是密钥**——`cc` / `cdx`
+这类值可猜，若直接当凭证用，任何能访问到端口的客户端都能消耗本机配置的上游额度。
 
-`require_ingress_secret` 为 `true` 时启用复合凭证：
+因此入站凭证**固定为复合形态**，裸 `client_token` 一律拒绝：
 
 ```
 Authorization: Bearer <admin_token>-<client_token>
@@ -414,19 +412,17 @@ Authorization: Bearer <admin_token>-<client_token>
 x-api-key: <admin_token>-<client_token>
 ```
 
-- 服务端用**前缀精确比对**剥离 `<admin_token>-`，只把剩余部分当作 `client_token` 查表；
-  admin 部分不进入日志、账本或任何出站请求。
+- 服务端用**前缀精确比对**（含 `-` 边界）剥离 `<admin_token>-`，只把剩余部分当作
+  `client_token` 查表；admin 部分不进入日志、账本或任何出站请求。
 - 验证失败统一返回 `401 unauthorized`，日志只记形态（`missing` / `shape_or_secret_mismatch`），
   不记原值。
 - `client_token` 自身含 `-` 不受影响（如 `<admin_token>-cc-pro` → `cc-pro`）。
-- `admin_token` 未配置而开关为 `true` → fail-closed，全部入站请求 401。
-- 该开关**只认布尔值**；写成 `"true"` / `1` 会告警并按 `false` 处理（避免误以为已生效）。
+- **`admin_token` 未配置 → fail-closed**，所有入站请求 401。缺前缀密钥时复合凭证不可能
+  成立，静默放行等于取消鉴权。
+- 修改 `admin_token` 后必须同步更新所有客户端，否则立刻 401。
 
-**启用顺序建议**：先部署支持复合凭证的版本（开关保持 `false`，行为不变）→ 逐个把客户端
-改成 `<admin_token>-<client_token>` 并验证 → 最后打开开关。开关随配置热重载生效，**不需要重启**。
-
-> 注意：该机制的安全强度完全取决于 `admin_token` 的保密性。若 `admin_token` 曾泄漏，
-> 必须先轮换，否则复合凭证等同于明文传递。
+> 该机制的安全强度完全取决于 `admin_token` 的保密性。若 `admin_token` 曾泄漏，必须先轮换，
+> 否则复合凭证等同于明文传递。
 
 ## 6. protocol 推断规则
 
