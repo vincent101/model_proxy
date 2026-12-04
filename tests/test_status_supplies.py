@@ -326,3 +326,49 @@ class TestRendering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFableTierVisibility(unittest.TestCase):
+    """fable 档曾被展示层漏掉。
+
+    回归 2026-12-04：`_supply_refs` / `format_routes` 用 TIER_NAMES
+    ("opus","sonnet","haiku") 遍历 tiers，只在 fable 档被引用的 supply
+    因此不出现在 status 的供给段，也不出现在 `route` 列表里——
+    但 sessions 段（从日志聚合）会显示它，造成两段不一致。
+    """
+
+    CFG = {
+        "supplies": [{"id": "astra"}, {"id": "sol"}],
+        "routes": [{"id": "r1",
+                    "tiers": {"fable": ["astra"],
+                              "opus": ["sol"],
+                              "sonnet": [], "haiku": []}}],
+    }
+
+    def test_fable_only_supply_appears_in_refs(self):
+        refs = f._supply_refs(self.CFG)
+        self.assertIn("astra", refs)
+        self.assertIn("r1", refs["astra"][0])
+        self.assertIn("fable", refs["astra"][0])
+
+    def test_fable_supply_rendered_in_health_section(self):
+        stats = {"astra": {"n": 5, "fail": 0, "ok_pct": 100.0, "ttft_ms": 900,
+                           "tps": 50.0, "codes": {}}}
+        lines = f._format_supplies(self.CFG, stats, cooldown={}, stream_health=None,
+                                   truncated=False, log_missing=False,
+                                   refs=f._supply_refs(self.CFG))
+        self.assertIn(" astra ", "\n".join(lines))
+
+    def test_format_routes_shows_fable(self):
+        out = "\n".join(f.format_routes(self.CFG["routes"]))
+        self.assertIn("fable", out)
+        self.assertIn("astra", out)
+
+    def test_tier_names_of_orders_fable_first(self):
+        route = {"tiers": {"haiku": [], "fable": [], "opus": [], "weird": []}}
+        self.assertEqual(f.tier_names_of(route),
+                         ("fable", "opus", "haiku", "weird"))
+
+    def test_tier_names_of_handles_missing_tiers(self):
+        self.assertEqual(f.tier_names_of({}), ())
+        self.assertEqual(f.tier_names_of({"tiers": None}), ())

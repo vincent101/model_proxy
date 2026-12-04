@@ -26,6 +26,25 @@ from core.session_identity import (
 
 TIER_NAMES = ("opus", "sonnet", "haiku")
 
+# 展示用的完整档位顺序（含 fable）。
+# TIER_NAMES 只用于 CLI 交互菜单（历史上只处理三档），**不应用于展示/统计**——
+# 否则 fable 档的 supply 不会出现在 status 的供给段，也不会出现在 route 列表里。
+_TIER_DISPLAY_ORDER = ("fable", "opus", "sonnet", "haiku")
+
+
+def tier_names_of(route: dict) -> tuple[str, ...]:
+    """该 route 实际声明的 tier 名，按档位从高到低；未登记的 tier 排在最后。
+
+    用 route 自身的 tiers 键而不是固定白名单，这样新增档位（如 fable）或未来
+    再引入别的档位都不需要改这个函数。
+    """
+    tiers = route.get("tiers")
+    if not isinstance(tiers, dict):
+        return ()
+    ordered = [t for t in _TIER_DISPLAY_ORDER if t in tiers]
+    extra = sorted(t for t in tiers if t not in _TIER_DISPLAY_ORDER)
+    return tuple(ordered + extra)
+
 # P0 degraded 阈值（用户拍板：fail%>30% 且样本≥5）
 DEGRADED_MIN_REQUESTS = 5
 DEGRADED_FAIL_PCT = 30.0
@@ -230,7 +249,7 @@ def _supply_refs(cfg: dict, *, forbidden_reference_token=None,
         rid = r.get("id", "?")
         toks = route_tokens.get(rid, [])
         toks_str = f"({','.join(toks)})" if toks else ""
-        for tn in TIER_NAMES:
+        for tn in tier_names_of(r):
             for sid in r.get("tiers", {}).get(tn, []):
                 if (forbidden_reference_token is not None and visible_supply_ids is not None
                         and sid in visible_supply_ids and
@@ -917,7 +936,7 @@ def format_routes(routes: list[dict]) -> list[str]:
 
         # 先尝试单行
         tier_parts = []
-        for tn in TIER_NAMES:
+        for tn in tier_names_of(r):
             ids = ",".join(tiers.get(tn, []))
             tier_parts.append(f"{tn}=[{ids}]")
         single = f"  {_pad(rid, 12)} {' '.join(tier_parts)} failover={failover}"
@@ -927,7 +946,7 @@ def format_routes(routes: list[dict]) -> list[str]:
         else:
             # 竖排
             lines.append(f"  {rid} (failover={failover})")
-            for tn in TIER_NAMES:
+            for tn in tier_names_of(r):
                 ids_str = ",".join(tiers.get(tn, []))
                 label = f"{tn}:"
                 indent = "    "
