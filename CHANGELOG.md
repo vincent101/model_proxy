@@ -2,6 +2,28 @@
 
 ## 未发布
 
+### 修复 fable 档 supply 在 status / route 里被漏掉
+
+**现象**：`status` 的供给段不显示 `openai-astra-mcli-3339`，但 active sessions
+段里有（`fable/openai-astra-mcli-3339(10%)`）。`route` 命令同样不显示 fable 档。
+
+**根因**：展示层用 `TIER_NAMES = ("opus", "sonnet", "haiku")` 遍历
+`route.tiers`。这个常量本是 CLI 交互菜单的档位集合（历史只处理三档），
+被误用于展示/统计后，**只在 fable 档被引用的 supply 完全不会进入
+`_supply_refs()` 的结果**，于是供给段按「未被任何 route 引用」把它跳过；
+`format_routes` 也不打印该档。sessions 段从日志 chains 聚合，不经这个白名单，
+所以两段不一致。
+
+**改法**：新增 `tier_names_of(route)`，遍历 route 自身声明的 tiers 键（而非固定
+白名单），按 fable → opus → sonnet → haiku 排序，未登记档位排最后。三处改用：
+`_supply_refs()`、`format_routes()` 的单行与竖排分支。
+
+`TIER_NAMES` 保持不变——CLI 菜单只处理三档是既有设计，不动它。
+
+**影响**：fable 档 supply 现在正常出现在 `status` 供给段与 `route` 列表；
+未来新增档位也不需要再改展示代码。
+
+
 ### 桥库随仓库分发（vendor/），clone 即用
 
 **问题**：桥库是平台相关的 c-shared 二进制（`.dylib` / `.dll`），不能交叉编译，
