@@ -134,6 +134,9 @@
   optional 字段扩进 required，模型填齐 Agent isolation 等可选参数）。a2r 出站默认
   `strict:false`；源工具显式声明优先；`ToolStrictStore` 支持从 strict 类 400 学习
   升级到 `strict:true`（48h TTL，同 ThinkingStripStore 模式）。
+  catpaw-ide 桥（`ide.go` 的 `toolRegistry`）自建 function 定义、不经 Python 转换层，
+  同样恒写 `strict:false`（源显式声明优先）；桥无学习态，若上游硬拒 false 会 400
+  走既有 cooldown+failover 并在 `status` 可见。
 - **r2a item ID 前缀**：生成 function_call item id 用 `fc_` 前缀（Responses 上游校验前缀）。
 - **passthrough responses 出站剥离 input item id（2026-11-11）**：上游除前缀外还校验
   「id 是否存在 / `encrypted_content` 内部 item_id 是否与声明 id 一致」，改名过不了第二条；

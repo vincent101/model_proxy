@@ -2,6 +2,37 @@
 
 ## 未发布
 
+### 修复 CatPaw IDE 桥不写 strict，导致模型填齐可选参数
+
+**现象**：`claude-opus-mcli-3339` / `openai-sol-mcli-3339` 等 catpaw-ide 供给上派
+Agent 时，主会话把 `isolation` 填成 `worktree`（枚举里只有 worktree/remote，
+没有「不隔离」），客户端据此误建隔离工作树。
+
+**根因**：工具定义进入 Catboss 时，`ide.go` 的 `toolRegistry` 只写
+`{type,function:{name,description,parameters}}`，**没有 `strict`**。Catboss 对省略
+strict 的工具按严格模式规范化 schema（required 扩成全字段），模型只能给每个可选参数
+填值。用无意义探针参数验证：修复前 sol/terra 会把探针填成空串，填齐行为确定。
+
+这与 2026-11-06 的 a2r strict 事故同机理，但 a2r 走 Python 转换层（已有 supply 级
+`ToolStrictStore`），catpaw-ide 走 Go 桥自建 function 定义，**完全绕过了那套策略**。
+
+**改法**：桥内 function 定义显式写 `strict:false`；源工具显式声明时按原值保留
+（与 Python 侧「源声明优先」一致）。客户端走 Anthropic 协议，本身无 strict 概念，
+保持「可选参数可选」是唯一正确映射，不是猜测默认值。
+
+**不做自学习**：Python 侧 learn 是因为 Responses 上游可能硬拒 `strict:false`；
+桥内若将来遇到，400 会走既有 cooldown+failover 并在 `status` 可见，再加 learn 不迟。
+
+**验证**：真实 Catboss 直连，六个在役模型（gpt-6.1-sol / gpt-6.1-terra /
+gpt-6.2-astra / deepseek-v4.1-flash / kimi-k3.1-pro / glm-5.3）全部接受 `false`，
+Agent 参数稳定只有 `description/prompt/subagent_type`；r2a 方向
+（responses → 桥）`message`/`items` 二选一语义同样保住。Go 新增 2 个单测
+（先失败后通过），Python 全套 143 ok / 0 意外失败。
+
+**影响面**：仅 catpaw-ide 供给。其它四条路径本就不受影响——a2r 已有 `strict:false`；
+anthropic passthrough 与 catpaw-cli 是 Anthropic 原生协议无该字段；responses
+passthrough 透传客户端 body，由客户端自己声明。
+
 ### 修复 fable 档 supply 在 status / route 里被漏掉
 
 **现象**：`status` 的供给段不显示 `openai-astra-mcli-3339`，但 active sessions
