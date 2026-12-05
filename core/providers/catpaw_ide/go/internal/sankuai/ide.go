@@ -131,7 +131,18 @@ func toolRegistry(body Object) (registry, error) {
 			}
 			r.names[spelling] = name
 		}
-		r.definitions = append(r.definitions, Object{"type": "function", "function": Object{"name": a, "description": str(t["description"]), "parameters": t["input_schema"]}})
+		// strict:false —— 工具定义进入 Catboss 时必须显式声明非严格模式。
+		// 省略时 Catboss 按严格模式规范化 schema：required 被扩成全字段，
+		// 模型只能给每个可选参数填值（2026-12-05 实测 gpt-6.1-sol / gpt-6.1-terra
+		// 把 Agent 的 optional isolation 填成 worktree，并给无意义 probe 填空串）。
+		// 客户端走 Anthropic 协议，本身没有 strict 概念，源工具也不带该字段；
+		// 保持「可选参数可选」是此处的唯一正确映射，不是猜测的默认值。
+		// 六个在役模型（sol/terra/astra/ds-flash/kimi/glm）实测均接受 false。
+		definition := Object{"name": a, "description": str(t["description"]), "parameters": t["input_schema"], "strict": false}
+		if v, ok := t["strict"].(bool); ok {
+			definition["strict"] = v
+		}
+		r.definitions = append(r.definitions, Object{"type": "function", "function": definition})
 	}
 	if r.required && len(r.names) == 0 {
 		return r, invalid("指定工具不存在")
