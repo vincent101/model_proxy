@@ -2,6 +2,26 @@
 
 ## 未发布
 
+### macOS 定时守护
+
+**背景**：服务没有 launchd plist。12-09 20:05 进程被系统内存压力（jetsam highwater）
+清掉后再没起来，直到次日手动重启，中间约 14 小时不可用。
+
+**做法**：`scripts/guard.py` 每 10 分钟跑一次 `status`，正常静默退出、异常才 `restart`。
+不接管启停，日常仍用 `on`/`off`/`restart`；人工停服前需 `guard.sh pause`。
+
+**为什么用 python3 而不是 shell**：macOS TCC 按可执行文件的**签名标识**授权 `~/Documents`
+访问。launchd 子进程实测 `/bin/bash`、`/bin/sh` 一律 `Operation not permitted`，
+`/opt/homebrew/bin/python3` 可读。plist 因此必须用 python3 启动，`guard.sh` 仅作终端入口。
+
+**与 `com.mtsso.keeper` 对齐**：同为 `/opt/homebrew/bin/python3` 启动、`RunAtLoad:true`、
+`Umask:63`(077)、无 `WorkingDirectory`。触发方式不同是有意的——guard 是 `StartInterval:600`，
+keeper 是每日 4 次凭据刷新。
+
+**安装脚本自带保护**：先备份旧 plist 到 `.bak`，写完 `plutil -lint` 校验，
+语法错误则回退并退出（无旧版本则删除写坏的），不会留下加载不上的 plist。
+
+
 ### 修复 CatPaw IDE 桥不写 strict，导致模型填齐可选参数
 
 **现象**：`claude-opus-mcli-3339` / `openai-sol-mcli-3339` 等 catpaw-ide 供给上派

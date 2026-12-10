@@ -417,9 +417,42 @@ TCP 可达不等于模型可用：重启远端客户端、发送最小消息，�
   白名单；HTTP 无 TLS，凭证可能被网络观察。保护 token、限制网络可达面，禁止通过端口转发、
   UPnP 或 DMZ 暴露公网。
 
-本机 SessionStart 可通过 `hooker/ensure_model_proxy.sh`（Windows 对应 `.bat`）委托 CLI `on`；`install` 仅识别标准 vault 布局并经确认时维护 hook，独立 clone/worktree 不向上猜 vault，首次交互确认仍须本人完成。运行中崩溃不会自动自愈；服务端睡眠、关机或离网不可达，远端请求不会触发其 hook，须在服务端恢复。
+本机 SessionStart 可通过 `hooker/ensure_model_proxy.sh`（Windows 对应 `.bat`）委托 CLI `on`；`install` 仅识别标准 vault 布局并经确认时维护 hook，独立 clone/worktree 不向上猜 vault，首次交互确认仍须本人完成。运行中崩溃默认不会自愈，需要装 [macOS 定时守护](#macos-定时守护可选)；服务端睡眠、关机或离网不可达，远端请求不会触发其 hook，须在服务端恢复。
 
 其他 MCP 服务须独立部署和管理；用户环境的可选说明见 [CONFIG](docs/CONFIG.md#用户环境可选-mcp-服务)。
+
+## macOS 定时守护（可选）
+
+服务本身没有 launchd plist，进程被杀（内存压力、系统安装、重启）后不会自己回来。守护补的就是这一段：每 10 分钟跑一次 `status`，正常就静默退出，异常才 `restart`。
+
+```bash
+./scripts/install-guard-macos.sh            # 安装/更新 LaunchAgent
+./scripts/install-guard-macos.sh uninstall  # 卸载
+
+./scripts/guard.sh status                   # 守护状态 + 最近 10 条记录
+./scripts/guard.sh pause                    # 人工停服前必须执行
+./scripts/guard.sh resume                   # 恢复守护
+```
+
+它**不接管启停**：日常仍用 `on` / `off` / `restart`。服务正常时一次周期不产生任何日志，只在重启成功或失败时写 `.runtime/guard.log`。
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 周期 | 600s | `StartInterval` |
+| `RunAtLoad` | true | 登录/开机立刻检查一次，避免重启后最长 10 分钟空窗 |
+| `Umask` | 077 | 日志按 0600 落盘，同机其他用户读不到异常栈 |
+| 解释器 | `/opt/homebrew/bin/python3` | 见下 |
+
+**为什么必须用 python3**：macOS TCC 按**可执行文件的签名标识**授权 `~/Documents` 访问，与路径无关。launchd 子进程实测：
+
+```
+/opt/homebrew/bin/python3   读文件 / listdir / 跑 cli status   全部 OK
+/bin/bash、/bin/sh          全部 Operation not permitted
+```
+
+所以 plist 不能用 shell 启动。`guard.sh` 只是终端里的包装入口，真实逻辑在 `guard.py`。
+
+`install` 会先备份旧 plist 到 `.bak`，写完用 `plutil -lint` 校验；语法错误则回退旧版本并退出，不会留下加载不上的 plist。
 
 ## 深入文档
 
