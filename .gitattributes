@@ -1,0 +1,3 @@
+# Vendored keeper files are recorded as exact byte-for-byte snapshots.
+# Disable Git's checkout/commit line-ending conversion on all platforms.
+/vendor/mtsso_keeper/*.py -text

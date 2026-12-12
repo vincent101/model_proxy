@@ -46,6 +46,41 @@ class WindowsCredentialIOTests(unittest.TestCase):
         self.assertTrue(self.io.is_private_file(str(backups[-1])))
         self.io.sync_file(str(self.path))
 
+    def test_fake_login_commits_pending_then_main_without_network(self):
+        now = 1800000000
+        tokens = {"accessToken": "fake-access-login", "refreshToken": "fake-refresh-login",
+                  "attestation": "fake-attestation"}
+        whoami = {"subject": "fake-user", "issuedAt": now - 100, "expire": now + 7200}
+        with patch.object(self.ide.time, "time", return_value=now), \
+             patch.object(self.ide, "login", return_value=tokens), \
+             patch.object(self.ide, "whoami", return_value=whoami), \
+             patch.object(self.ide, "_notify", return_value=True):
+            result = self.ide.login_and_commit()
+        self.assertEqual((result.verdict, result.code), ("healthy", 0))
+        self.assertEqual(self.ide.read_cred()["refreshToken"], "fake-refresh-login")
+        self.assertFalse((self.root / "catpaw_ide_pending.json").exists())
+
+    def test_fake_expired_credential_refreshes_once_and_recovers_pending(self):
+        now = 1800000000
+        expired = dict(self.cred, issuedAt=now - 1000, expire=now - 1)
+        self.ide.write_cred(expired)
+
+        def whoami(token):
+            if token == "fake-access-a":
+                raise self.ide.AuthExpired("fake expired")
+            return {"subject": "fake-user", "issuedAt": now - 1000, "expire": now + 7200}
+
+        response = {"access_token": "fake-access-new", "refresh_token": "fake-refresh-new"}
+        with patch.object(self.ide.time, "time", return_value=now), \
+             patch.object(self.ide, "whoami", side_effect=whoami), \
+             patch.object(self.ide, "refresh", return_value=response) as refresh, \
+             patch.object(self.ide, "_notify", return_value=True):
+            result = self.ide.ensure()
+        self.assertEqual((result.verdict, result.code), ("renewed", 0))
+        refresh.assert_called_once()
+        self.assertEqual(self.ide.read_cred()["refreshToken"], "fake-refresh-new")
+        self.assertFalse((self.root / "catpaw_ide_pending.json").exists())
+
     def test_generation_conflict_keeps_original(self):
         self.ide.write_cred(self.cred)
         with self.assertRaises(self.ide.GenerationConflict):
