@@ -4520,8 +4520,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def _windows_check_config_targets(runtime_paths, config_path, *, project_root=None,
-                                  initial_missing_parents=()):
-    """Use held Windows path evidence for configs, sidecar, and all roles."""
+                                  initial_missing_parents=(),
+                                  preserve_runtime_preflight_error=False):
+    """Check configs and roles together; return a non-authoritative snapshot.
+
+    All leases are revalidated and closed before the snapshot is returned.
+    Callers must still acquire locks and recheck at later mutation boundaries.
+    """
     import ntpath
     from pathlib import PureWindowsPath
     from core import windows_paths
@@ -4534,8 +4539,9 @@ def _windows_check_config_targets(runtime_paths, config_path, *, project_root=No
         business = PureWindowsPath(ntpath.abspath(os.fspath(config_path)))
         path_config = PureWindowsPath(ntpath.join(project, "config", "runtime_paths.json"))
         sidecar = business.parent / "session_overrides.json"
-        _, scope = _windows_open_preflight(project, runtime_paths, light=True,
-                                           initial_missing_parents=initial_missing_parents)
+        snapshot, scope = _windows_open_preflight(
+            project, runtime_paths, light=True,
+            initial_missing_parents=initial_missing_parents)
         backend = scope["__root__"]._backend
         for path in (business, path_config, sidecar):
             lease = windows_paths.inspect(
@@ -4559,9 +4565,18 @@ def _windows_check_config_targets(runtime_paths, config_path, *, project_root=No
                     raise LockError("config_path_conflict")
         for lease in (*scope.values(), *inputs):
             lease.revalidate()
+        # The snapshot and all config/sidecar observations are bracketed by
+        # the same live path leases. Callers may compare this fresh snapshot
+        # after this function successfully closes every lease.
+        return snapshot
     except LockError:
         raise
     except Exception as exc:
+        if (preserve_runtime_preflight_error and scope is None
+                and isinstance(exc, PreflightError)):
+            # The migration guard previously performed this runtime scan
+            # separately and exposed its PreflightError unchanged.
+            raise
         # The opening preflight may fail while closing an internal HANDLE,
         # before it hands us any leases. Preserve that unknown outcome rather
         # than downgrading it to an ordinary path-verification failure.
@@ -5308,8 +5323,17 @@ def _verify_migration_guard(guard, config_path, config_store, listen_cfg, anchor
         verify_held_instance_locks(anchor, legacy)
         windows_light = (os.name == "nt" and isinstance(expected_records, dict)
                          and set(expected_records) == {"windows_active"})
-        fresh = (inspect_runtime_identities(_PACKAGE_DIR, _runtime_paths, windows_light=True)
-                 if windows_light else inspect_runtime_identities(_PACKAGE_DIR, _runtime_paths)).as_dict()
+        if windows_light:
+            # _windows_check_config_targets already opens and revalidates the
+            # same light runtime-role snapshot before checking config aliases.
+            # Use that fresh snapshot rather than performing a separate full
+            # walk immediately before it. Both checks still happen under the
+            # same live leases, without caching across startup transitions.
+            fresh = _windows_check_config_targets(
+                _runtime_paths, config_path,
+                preserve_runtime_preflight_error=True).as_dict()
+        else:
+            fresh = inspect_runtime_identities(_PACKAGE_DIR, _runtime_paths).as_dict()
         previous = legacy.snapshot.as_dict()
         for key in (*PATH_KEYS, "state_dir", "anchor.lock"):
             if key == "log" and allow_log_change:
@@ -5319,7 +5343,8 @@ def _verify_migration_guard(guard, config_path, config_store, listen_cfg, anchor
                     raise PreflightError("preflight_changed", "Runtime log path changed")
             elif fresh[key] != previous[key]:
                 raise PreflightError("preflight_changed", "Runtime path identity changed")
-        _check_config_targets(_runtime_paths, config_path)
+        if not windows_light:
+            _check_config_targets(_runtime_paths, config_path)
         state = Path(legacy.snapshot.as_dict()["state_dir"].canonical)
         if (os.name == "nt" and isinstance(expected_records, dict)
                 and set(expected_records) == {"windows_active"}):
@@ -5398,8 +5423,9 @@ def _windows_main(config_path):
         initial_missing_parents=windows_initial_missing_parents(
             _runtime_paths, os.environ.get("LOCALAPPDATA")))
     prepare_windows_runtime_directories(_PACKAGE_DIR, _runtime_paths, os.environ.get("LOCALAPPDATA"))
-    _check_config_targets(_runtime_paths, config_path)
-    snapshot = inspect_runtime_identities(_PACKAGE_DIR, _runtime_paths, windows_light=True)
+    # Directory preparation can change the observed tree: take a fresh joint
+    # config/runtime snapshot after it, not the earlier pre-creation one.
+    snapshot = _windows_check_config_targets(_runtime_paths, config_path)
     state = Path(snapshot.as_dict()["state_dir"].canonical)
     if not snapshot.as_dict()["state_dir"].exists:
         raise PreflightError("windows_state_directory_unverified",

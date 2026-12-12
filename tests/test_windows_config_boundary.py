@@ -167,16 +167,27 @@ class WindowsConfigBoundaryTests(unittest.TestCase):
              patch.object(server, "resolve_listen", return_value=listen), \
              patch.object(server, "resolve_runtime_paths", return_value=runtime), \
              patch.object(server, "_check_config_targets"), \
+             patch.object(server, "_windows_check_config_targets", return_value=snapshot) as shared, \
              patch.object(server, "_check_legacy_observations", return_value=()), \
              patch.object(server, "_capture_migration_ledger", return_value=ledger), \
              patch.object(server, "verify_held_instance_locks"), \
-             patch.object(server, "inspect_runtime_identities", return_value=snapshot), \
+             patch.object(server, "inspect_runtime_identities", return_value=snapshot) as identity_check, \
              patch.object(discovery, "read_windows_active", return_value=None), \
              patch.object(win, "read_guarded_file", wraps=win.read_guarded_file) as guarded:
             server._capture_confirmation_snapshot(self.EXTERNAL, store, listen, legacy)
             guard = server._capture_migration_guard(self.EXTERNAL, store, listen, legacy)
+            previous_scans = identity_check.call_count
             server._verify_migration_guard(guard, self.EXTERNAL, store, listen, None, legacy,
                                            {"windows_active": None})
+            shared.assert_called_once_with(
+                runtime, self.EXTERNAL, preserve_runtime_preflight_error=True)
+            self.assertEqual(identity_check.call_count, previous_scans)
+            changed_items = dict(items, pid=object())
+            shared.return_value = SimpleNamespace(as_dict=lambda: changed_items)
+            with self.assertRaises(discovery.PreflightError) as caught:
+                server._verify_migration_guard(guard, self.EXTERNAL, store, listen, None, legacy,
+                                               {"windows_active": None})
+            self.assertEqual(caught.exception.code, "preflight_changed")
             self.assertGreaterEqual(len(guarded.call_args_list), 10)
             for call in guarded.call_args_list:
                 target = call.args[0]

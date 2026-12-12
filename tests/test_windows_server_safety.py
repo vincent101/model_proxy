@@ -115,6 +115,91 @@ class WindowsLegacyObservationTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "config_path_conflict")
         self.assertFalse(self.fs.handles)
 
+    def test_config_check_returns_fresh_runtime_snapshot_and_closes_leases(self):
+        from pathlib import PureWindowsPath
+        business = self.ROOT + r"\config.json"
+        paths_config = self.ROOT + r"\config\runtime_paths.json"
+        self.fs.objects[business] = dict(self.fs.obj(710), data=b"{}")
+        self.fs.objects[paths_config] = dict(self.fs.obj(711), data=b"{}")
+        expected = self.discovery.inspect_runtime_identities(
+            self.ROOT, self.paths, windows_light=True)
+        with patch.object(server, "_PACKAGE_DIR", PureWindowsPath(self.ROOT)):
+            snapshot = server._windows_check_config_targets(self.paths, business)
+        self.assertEqual(snapshot, expected)
+        self.assertFalse(self.fs.handles)
+
+    def test_shared_snapshot_avoids_a_separate_runtime_walk(self):
+        from pathlib import PureWindowsPath
+        business = self.ROOT + r"\config.json"
+        paths_config = self.ROOT + r"\config\runtime_paths.json"
+        self.fs.objects[business] = dict(self.fs.obj(710), data=b"{}")
+        self.fs.objects[paths_config] = dict(self.fs.obj(711), data=b"{}")
+        with patch.object(server, "_PACKAGE_DIR", PureWindowsPath(self.ROOT)):
+            self.fs.calls.clear()
+            expected = self.discovery.inspect_runtime_identities(
+                self.ROOT, self.paths, windows_light=True)
+            server._windows_check_config_targets(self.paths, business)
+            old_opens = sum(call[0] == "open" for call in self.fs.calls)
+            self.fs.calls.clear()
+            snapshot = server._windows_check_config_targets(self.paths, business)
+            new_opens = sum(call[0] == "open" for call in self.fs.calls)
+        self.assertEqual(snapshot, expected)
+        self.assertGreater(old_opens, new_opens)
+        self.assertFalse(self.fs.handles)
+
+    def test_config_check_rejects_runtime_acl_drift_while_config_is_opened(self):
+        from pathlib import PureWindowsPath
+        business = self.ROOT + r"\config.json"
+        paths_config = self.ROOT + r"\config\runtime_paths.json"
+        self.fs.objects[business] = dict(self.fs.obj(710), data=b"{}")
+        self.fs.objects[paths_config] = dict(self.fs.obj(711), data=b"{}")
+        changed = []
+
+        def mutate(_kind, path, _count):
+            if path == business and not changed:
+                self.fs.objects[self.paths["log"]]["control"] ^= 0x1000
+                changed.append(True)
+
+        self.fs.on_open = mutate
+        with patch.object(server, "_PACKAGE_DIR", PureWindowsPath(self.ROOT)):
+            with self.assertRaises(server.LockError):
+                server._windows_check_config_targets(self.paths, business)
+        self.assertTrue(changed)
+        self.assertFalse(self.fs.handles)
+
+    def test_config_check_does_not_return_snapshot_when_lease_close_is_unknown(self):
+        from pathlib import PureWindowsPath
+        business = self.ROOT + r"\config.json"
+        paths_config = self.ROOT + r"\config\runtime_paths.json"
+        self.fs.objects[business] = dict(self.fs.obj(710), data=b"{}")
+        self.fs.objects[paths_config] = dict(self.fs.obj(711), data=b"{}")
+        close_all = self.discovery._windows_close_leases
+
+        def close_then_report_unknown(leases):
+            close_all(leases)
+            raise PreflightError("release_unknown", "fake close uncertainty")
+
+        with patch.object(server, "_PACKAGE_DIR", PureWindowsPath(self.ROOT)), \
+             patch.object(self.discovery, "_windows_close_leases", side_effect=close_then_report_unknown):
+            with self.assertRaises(server.LockError) as caught:
+                server._windows_check_config_targets(self.paths, business)
+        self.assertEqual(caught.exception.code, "lock_release_unknown")
+        self.assertFalse(self.fs.handles)
+
+    def test_initial_preflight_error_can_keep_migration_guard_diagnostic(self):
+        error = PreflightError("windows_evidence_unavailable", "fake")
+        business = self.ROOT + r"\config.json"
+        with patch.object(self.discovery, "_windows_open_preflight", side_effect=error):
+            with self.assertRaises(PreflightError) as caught:
+                server._windows_check_config_targets(
+                    self.paths, business, project_root=self.ROOT,
+                    preserve_runtime_preflight_error=True)
+            self.assertEqual(caught.exception.code, "windows_evidence_unavailable")
+            with self.assertRaises(server.LockError) as caught:
+                server._windows_check_config_targets(
+                    self.paths, business, project_root=self.ROOT)
+            self.assertEqual(caught.exception.code, "config_path_unknown")
+
     def test_config_hardlink_alias_to_runtime_role_is_rejected(self):
         from pathlib import PureWindowsPath
         business = self.ROOT + r"\config.json"

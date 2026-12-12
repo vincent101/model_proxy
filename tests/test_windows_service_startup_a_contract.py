@@ -44,7 +44,7 @@ class LightStartupTests(unittest.TestCase):
         p(discovery, "prepare_windows_log", side_effect=lambda root, paths, snapshot: snapshot)
         p(server, "_check_config_targets")
         # _windows_main 直接调用 _windows_check_config_targets（不走 _check_config_targets）
-        p(server, "_windows_check_config_targets")
+        p(server, "_windows_check_config_targets", return_value=self.snapshot)
         p(server, "inspect_runtime_identities", return_value=self.snapshot)
         p(server, "verify_record_directory")
         p(server, "acquire_lock", side_effect=acquire)
