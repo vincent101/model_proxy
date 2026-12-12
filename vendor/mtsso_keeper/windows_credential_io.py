@@ -228,6 +228,19 @@ def _directory(path: str, *, create: bool = False, write: bool = False, api=None
                 if not inside_profile or ntpath.normcase(pathname) == ntpath.normcase(profile):
                     raise _error("Windows credential directory unavailable") from None
                 native.mkdir_private(pathname, native.user_sid())
+                # Flush the parent directory entry before any credential can
+                # be written into the newly created child.
+                parent_path, _, parent_identity = handles[-1]
+                parent_flush = native.open(parent_path, directory=True,
+                                           access=_GENERIC_READ | _GENERIC_WRITE)
+                try:
+                    if native.identity(parent_flush, "directory") != parent_identity:
+                        raise _error("Windows credential parent changed")
+                    native.flush(parent_flush)
+                    if native.identity(parent_flush, "directory") != parent_identity:
+                        raise _error("Windows credential parent changed")
+                finally:
+                    native.close(parent_flush)
                 handle = native.open(pathname, directory=True)
             try:
                 identity = native.identity(handle, "directory")

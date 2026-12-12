@@ -89,6 +89,13 @@ class WindowsCredentialIOTests(unittest.TestCase):
         self.assertEqual(self.ide.read_cred(), self.cred)
         self.assertEqual(list(self.root.glob("catpaw_ide_session.json.tmp.*")), [])
 
+    def test_unicode_path_and_nested_private_directory(self):
+        target = self.root / "中文 目录" / "凭据.json"
+        self.io.atomic_json(str(target), {"fake": "value"}, None,
+                            self.ide._read_json, self.ide.GenerationConflict)
+        self.assertEqual(self.io.read_json(str(target)), {"fake": "value"})
+        self.assertTrue(self.io.is_private_file(str(target)))
+
     def test_unchanged_credential_does_not_create_extra_backup(self):
         self.ide.write_cred(self.cred)
         self.ide.write_cred(self.cred)

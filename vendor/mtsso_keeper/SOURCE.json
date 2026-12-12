@@ -6,7 +6,7 @@
   "source_commit": "b2d7f72ea0f2825514e87002bb8e8977431c4cd3",
   "source_commit_date": "2026-11-26T21:24:21+08:00",
   "source_dirty": true,
-  "snapshot_at": "2026-12-13T01:42:13+0800",
+  "snapshot_at": "2026-12-13T01:52:38+0800",
   "vendored_by": "tools/model_proxy/scripts/vendor_mtsso_keeper.py --sync",
   "components": {
     "catpaw-ide": [
@@ -39,9 +39,9 @@
       "source_mtime": "2026-12-13T01:11:35+0800"
     },
     "windows_credential_io.py": {
-      "sha256": "5d422bbe88c335312f097973c4c4f6df692e1ba849bf15bfcdb0e3af3c962754",
-      "bytes": 18263,
-      "source_mtime": "2026-12-13T01:41:14+0800"
+      "sha256": "a5621f5f87213b4e500fa7a852b1dffe2bc62ce7a71cc41408355ce66ecf7690",
+      "bytes": 19075,
+      "source_mtime": "2026-12-13T01:52:00+0800"
     }
   },
   "notes": [
