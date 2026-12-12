@@ -219,12 +219,13 @@ def _directory(path: str, *, create: bool = False, write: bool = False, api=None
             try:
                 handle = native.open(pathname, directory=True)
             except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     inside_profile = ntpath.commonpath((profile, pathname)).casefold() == profile.casefold()
                 except ValueError:
                     inside_profile = False
-                if (not create or not inside_profile
-                        or ntpath.normcase(pathname) == ntpath.normcase(profile)):
+                if not inside_profile or ntpath.normcase(pathname) == ntpath.normcase(profile):
                     raise _error("Windows credential directory unavailable") from None
                 native.mkdir_private(pathname, native.user_sid())
                 handle = native.open(pathname, directory=True)

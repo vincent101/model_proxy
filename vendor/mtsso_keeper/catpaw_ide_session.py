@@ -233,7 +233,13 @@ def read_cred(path: str = CRED_FILE) -> dict | None:
             with open(os.path.expanduser(path), encoding="utf-8") as f:
                 v = json.load(f)
         return v if isinstance(v, dict) else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if os.name == "nt":
+            raise  # Unverifiable privacy is not proof that credentials are absent.
+        return None
+    except ValueError:
         return None
 
 
@@ -415,7 +421,13 @@ def _read_json(path: str):
             return _windows_credential_io().read_json(path)
         with open(os.path.expanduser(path), encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if os.name == "nt":
+            raise  # Never reset uncertain status/pending evidence before refresh.
+        return None
+    except ValueError:
         return None
 
 

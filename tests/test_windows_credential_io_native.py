@@ -92,8 +92,9 @@ class WindowsCredentialIOTests(unittest.TestCase):
     def test_hardlinked_credential_is_not_accepted(self):
         self.ide.write_cred(self.cred)
         os.link(self.path, self.root / "fake-hardlink")
-        self.assertIsNone(self.ide.read_cred())
-        with self.assertRaises(self.ide.GenerationConflict):
+        with self.assertRaises(OSError):
+            self.ide.read_cred()
+        with self.assertRaises(OSError):
             self.ide.write_cred(dict(self.cred, accessToken="fake-new"))
 
     def test_lock_prevents_other_process_from_acquiring(self):
@@ -115,9 +116,23 @@ class WindowsCredentialIOTests(unittest.TestCase):
         result = subprocess.run([str(icacls), str(self.path), "/grant:r", "*S-1-1-0:(R)"],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIsNone(self.ide.read_cred())
+        with self.assertRaises(OSError):
+            self.ide.read_cred()
         with self.assertRaises(OSError):
             self.io.is_private_file(str(self.path))
+
+    def test_untrusted_status_acl_stops_before_network_or_refresh(self):
+        self.ide.write_cred(self.cred)
+        status = self.root / "catpaw_ide_status.json"
+        self.ide._atomic_json(str(status), {"post_in_flight": True})
+        icacls = pathlib.Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+        result = subprocess.run([str(icacls), str(status), "/grant:r", "*S-1-1-0:(R)"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(self.ide, "whoami", side_effect=AssertionError("network forbidden")), \
+             patch.object(self.ide, "refresh", side_effect=AssertionError("refresh forbidden")):
+            with self.assertRaises(OSError):
+                self.ide.ensure()
 
 
 if __name__ == "__main__":

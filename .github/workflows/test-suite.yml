@@ -27,6 +27,10 @@ on:
         description: '只跑这些文件（空格分隔，留空跑全部）'
         required: false
         default: ''
+      python_version:
+        description: 'Python 版本（例如 3.12 或 3.14）'
+        required: false
+        default: '3.12'
   push:
     tags:
       - 'test-v*'
@@ -35,7 +39,7 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: '3.12'
+  PYTHON_VERSION: ${{ inputs.python_version || '3.12' }}
   # Windows 控制台默认 cp1252；测试与工具输出含中文，必须显式 UTF-8。
   PYTHONIOENCODING: utf-8
   PYTHONUTF8: '1'
