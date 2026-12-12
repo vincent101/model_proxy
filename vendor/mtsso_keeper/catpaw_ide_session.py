@@ -227,8 +227,11 @@ def refresh(access_token: str, refresh_token: str, attestation: str) -> dict:
 # ── 凭据文件 ─────────────────────────────────────────────────────────
 def read_cred(path: str = CRED_FILE) -> dict | None:
     try:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            v = json.load(f)
+        if os.name == "nt":
+            v = _windows_credential_io().read_json(path)
+        else:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                v = json.load(f)
         return v if isinstance(v, dict) else None
     except (OSError, ValueError):
         return None
@@ -236,21 +239,20 @@ def read_cred(path: str = CRED_FILE) -> dict | None:
 
 def write_cred(cred: dict, path: str = CRED_FILE) -> None:
     """兼容入口：取得 IDE 独占锁后提交。"""
-    os.makedirs(os.path.dirname(os.path.expanduser(LOCK_FILE)), mode=0o700, exist_ok=True)
-    handle = file_lock.try_acquire(os.path.expanduser(LOCK_FILE))
+    handle = acquire_lock()
     if handle is None:
         raise RuntimeError("IDE 锁忙")
-    _HELD_IDE_LOCK.handle = handle
     try:
         current = read_cred(path)
         _commit_main_cred(handle, path, _generation(current) if _valid_cred(current) else "", cred)
     finally:
-        _HELD_IDE_LOCK.handle = None
-        file_lock.release(handle)
+        release_lock(handle)
 
 
 def _backup(path: str) -> str:
     """严格备份；备份失败不得刷新或覆盖目标。"""
+    if os.name == "nt":
+        return _windows_credential_io().backup(path, BACKUP_DIR)
     saved = core.backup_file(os.path.expanduser(path), os.path.expanduser(BACKUP_DIR))
     if not saved or not os.path.isfile(saved):
         raise OSError("备份失败")
@@ -409,6 +411,8 @@ def _generation(cred: dict) -> str:
 
 def _read_json(path: str):
     try:
+        if os.name == "nt":
+            return _windows_credential_io().read_json(path)
         with open(os.path.expanduser(path), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
@@ -420,7 +424,31 @@ def load_status() -> dict:
     return obj if isinstance(obj, dict) else {}
 
 
+def _windows_credential_io():
+    # Imported lazily: macOS keeper remains independent of Windows APIs.
+    import windows_credential_io
+    return windows_credential_io
+
+
+def _prepare_ide_dir() -> None:
+    directory = os.path.dirname(os.path.expanduser(LOCK_FILE))
+    if os.name == "nt":
+        _windows_credential_io().ensure_private_directory(directory)
+        # Verify the durability primitive before any login or refresh POST.
+        _windows_credential_io().sync_dir(os.path.join(directory, "probe"))
+    else:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+
+
+def _is_private_file(path: str) -> bool:
+    if os.name == "nt":
+        return _windows_credential_io().is_private_file(path)
+    return not (os.stat(os.path.expanduser(path)).st_mode & 0o077)
+
+
 def _sync_dir(path: str) -> None:
+    if os.name == "nt":
+        return _windows_credential_io().sync_dir(path)
     directory = os.path.dirname(os.path.abspath(os.path.expanduser(path)))
     fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
@@ -430,12 +458,17 @@ def _sync_dir(path: str) -> None:
 
 
 def _sync_file(path: str) -> None:
+    if os.name == "nt":
+        return _windows_credential_io().sync_file(path)
     with open(os.path.expanduser(path), "rb") as f:
         os.fsync(f.fileno())
     _sync_dir(path)
 
 
 def _atomic_json(path: str, obj, expected_current=None) -> None:
+    if os.name == "nt":
+        return _windows_credential_io().atomic_json(
+            path, obj, expected_current, _read_json, GenerationConflict)
     target = os.path.expanduser(path)
     os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
     tmp = target + ".tmp"
@@ -647,7 +680,7 @@ def _checked_write(path: str, obj: dict, validator, *, baseline: bool = False,
     elif not baseline:
         raise OSError("缺少备份基线")
     _atomic_json(path, obj, expected_current)
-    if _read_json(path) != obj or os.stat(target).st_mode & 0o077:
+    if _read_json(path) != obj or not _is_private_file(target):
         raise OSError("完整回读或权限校验失败")
 
 
@@ -658,6 +691,8 @@ def _assert_ide_lock(handle) -> None:
             os.fstat(handle.fileno()).st_ino != os.stat(lock_path).st_ino or
             os.fstat(handle.fileno()).st_dev != os.stat(lock_path).st_dev):
         raise RuntimeError("未持有 IDE 锁")
+    if os.name == "nt":
+        _windows_credential_io().verify_lock(handle, LOCK_FILE)
 
 
 def _commit_main_cred(handle, path: str, expected_generation: str, cred: dict) -> None:
@@ -674,7 +709,7 @@ def _commit_main_cred(handle, path: str, expected_generation: str, cred: dict) -
             raise GenerationConflict("凭据代际变化")
     elif not _valid_cred(current) or _generation(current) != expected_generation:
         raise GenerationConflict("凭据代际变化")
-    if current == cred and not os.stat(os.path.expanduser(path)).st_mode & 0o077:
+    if current == cred and _is_private_file(path):
         _sync_file(path)
         latest = read_cred(path)
         if not _valid_cred(latest) or _generation(latest) != expected_generation:
@@ -717,7 +752,7 @@ def _apply_verified_lifetime(st: dict, path: str, cred: dict, checked: CheckResu
     if checked.new_expire != cred["expire"] or checked.new_issued_at != cred["issuedAt"]:
         _commit_main_cred(handle, path, _generation(cred),
                           dict(cred, expire=checked.new_expire, issuedAt=checked.new_issued_at))
-    elif os.stat(os.path.expanduser(path)).st_mode & 0o077:
+    elif not _is_private_file(path):
         _commit_main_cred(handle, path, _generation(cred), cred)
     st.update(new_expire=checked.new_expire, new_issued_at=checked.new_issued_at,
               remaining=checked.remaining)
@@ -913,10 +948,17 @@ def _discard_stale_pending(st: dict, path: str, p: dict, now: float, handle) -> 
 
 
 def acquire_lock():
-    os.makedirs(os.path.dirname(os.path.expanduser(LOCK_FILE)), mode=0o700, exist_ok=True)
+    _prepare_ide_dir()
     handle = file_lock.try_acquire(os.path.expanduser(LOCK_FILE))
     if handle is not None:
         _HELD_IDE_LOCK.handle = handle
+        if os.name == "nt":
+            try:
+                _windows_credential_io().verify_lock(handle, LOCK_FILE)
+            except BaseException:
+                _HELD_IDE_LOCK.handle = None
+                file_lock.release(handle)
+                raise
     return handle
 
 
@@ -1428,11 +1470,9 @@ def attestation_warning(cred: dict | None) -> str | None:
 
 
 def login_and_commit(path: str = CRED_FILE, verbose: bool = False) -> EnsureResult:
-    os.makedirs(os.path.dirname(os.path.expanduser(LOCK_FILE)), mode=0o700, exist_ok=True)
-    handle = file_lock.try_acquire(os.path.expanduser(LOCK_FILE))
+    handle = acquire_lock()
     if handle is None:
         return EnsureResult("retry_wait", EXIT_FAIL, "lock_busy")
-    _HELD_IDE_LOCK.handle = handle
     try:
         current = read_cred(path)
         existing_pending = None
@@ -1470,8 +1510,7 @@ def login_and_commit(path: str = CRED_FILE, verbose: bool = False) -> EnsureResu
         st["next_retry_at"] = 0
         return _recover_pending(st, path, time.time(), handle)
     finally:
-        _HELD_IDE_LOCK.handle = None
-        file_lock.release(handle)
+        release_lock(handle)
 
 
 def main() -> int:
@@ -1503,6 +1542,11 @@ def main() -> int:
     except RuntimeError as e:
         print(f"需要人工：{e}", file=sys.stderr)
         return EXIT_HUMAN
+    except OSError:
+        if os.name != "nt":
+            raise
+        print("Windows 凭据存储不可用：请检查私有 ACL、文件系统和磁盘权限。", file=sys.stderr)
+        return EXIT_FAIL
     except UpstreamChanged as e:
         print(f"上游契约变化：{e}", file=sys.stderr)
         return EXIT_UPSTREAM

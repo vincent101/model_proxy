@@ -5,32 +5,46 @@
   "source_path": "tools/mtsso_keeper",
   "source_commit": "b2d7f72ea0f2825514e87002bb8e8977431c4cd3",
   "source_commit_date": "2026-11-26T21:24:21+08:00",
-  "source_dirty": false,
-  "snapshot_at": "2026-11-27T10:38:35+0800",
+  "source_dirty": true,
+  "snapshot_at": "2026-12-13T01:32:13+0800",
   "vendored_by": "tools/model_proxy/scripts/vendor_mtsso_keeper.py --sync",
   "components": {
     "catpaw-ide": [
       "catpaw_ide_session.py",
       "file_lock.py",
-      "mtsso_core.py"
+      "mtsso_core.py",
+      "windows_credential_acl.py",
+      "windows_credential_io.py"
     ]
   },
   "files": {
     "catpaw_ide_session.py": {
-      "sha256": "152bd406ba1e53d4d855e9e780729bff56f9ef88b6a4f20b26806345211886cb",
-      "bytes": 71718,
-      "source_mtime": "2026-11-26T19:59:30+0800"
+      "sha256": "a3687b7a58111003f5081d9d38d4253eb61d496fd64c5fd1b958f614afb49fc7",
+      "bytes": 73109,
+      "source_mtime": "2026-12-13T01:29:29+0800"
     },
     "file_lock.py": {
       "sha256": "68bd76569c8cb9958a7f4c6e421448810ae88271ce39a0d03b1225a4fb370c10",
       "bytes": 3582,
-      "source_mtime": "2026-11-26T16:41:04+0800"
+      "source_mtime": "2026-12-13T01:03:58+0800"
     },
     "mtsso_core.py": {
       "sha256": "2f3bbd214af60aeff742e2fa50d8345a9d5746a32e9f4186ddef4edf03024c15",
       "bytes": 19255,
-      "source_mtime": "2026-11-26T20:49:38+0800"
+      "source_mtime": "2026-12-13T01:03:58+0800"
+    },
+    "windows_credential_acl.py": {
+      "sha256": "0dc764cda1788087c13484fe2e4f0a18f900f8db74a37a5ff5b9c89d1b05d03d",
+      "bytes": 25835,
+      "source_mtime": "2026-12-13T01:11:35+0800"
+    },
+    "windows_credential_io.py": {
+      "sha256": "6a12251875c7a44172ea91f52aacc2108f218d4866b85e3ac17e2a60876293cb",
+      "bytes": 18246,
+      "source_mtime": "2026-12-13T01:30:59+0800"
     }
   },
-  "notes": []
+  "notes": [
+    "快照取自 keeper 工作区（含未提交改动）；keeper 冻结后应重跑 --sync 重新冻结。"
+  ]
 }

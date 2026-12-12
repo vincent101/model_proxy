@@ -31,7 +31,10 @@ DEFAULT_SOURCE = Path("/Users/vincentwang/Documents/NoteVault/tools/mtsso_keeper
 #     mc CLI 登录即得，**零脚本**。mcli_token.py（探测/铸票/回写）属于凭据管理，
 #     与 keeper 的 6h tick、state 记账强耦合，不进本快照
 COMPONENTS = {
-    "catpaw-ide": ["catpaw_ide_session.py", "file_lock.py", "mtsso_core.py"],
+    "catpaw-ide": [
+        "catpaw_ide_session.py", "file_lock.py", "mtsso_core.py",
+        "windows_credential_acl.py", "windows_credential_io.py",
+    ],
 }
 
 # 绝不允许出现在快照里的名字（运行态/凭据/守护体系/缓存）。

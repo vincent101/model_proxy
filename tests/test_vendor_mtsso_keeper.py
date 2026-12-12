@@ -99,7 +99,9 @@ class VendorSnapshotTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as td:
                     for name in names:
                         shutil.copy2(VENDOR / name, Path(td) / name)
-                    env = dict(os.environ, HOME=td, PYTHONDONTWRITEBYTECODE="1")
+                    # Windows expanduser uses USERPROFILE rather than HOME.
+                    env = dict(os.environ, HOME=td, USERPROFILE=td,
+                               PYTHONDONTWRITEBYTECODE="1")
                     proc = subprocess.run(
                         [sys.executable, str(Path(td) / entry[component]), "--check"],
                         capture_output=True, text=True, env=env, timeout=120)
