@@ -154,6 +154,33 @@ class WindowsCredentialIOTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.io.is_private_file(str(self.path))
 
+    def test_public_credential_directory_stops_before_network(self):
+        self.ide.write_cred(self.cred)
+        icacls = pathlib.Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+        result = subprocess.run([str(icacls), str(self.root), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(self.ide, "whoami", side_effect=AssertionError("network forbidden")), \
+             patch.object(self.ide, "refresh", side_effect=AssertionError("refresh forbidden")):
+            with self.assertRaises(OSError):
+                self.ide.ensure()
+
+    def test_junction_credential_directory_is_rejected(self):
+        actual = self.root / "actual"
+        self.io.ensure_private_directory(str(actual))
+        sentinel = actual / "sentinel.json"
+        self.io.atomic_json(str(sentinel), {"fake": "value"}, None,
+                            self.ide._read_json, self.ide.GenerationConflict)
+        junction = self.root / "fake-junction"
+        cmd = pathlib.Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+        result = subprocess.run([str(cmd), "/d", "/c", "mklink", "/J",
+                                 str(junction), str(actual)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.assertRaises(OSError):
+            self.io.ensure_private_directory(str(junction))
+        self.assertEqual(self.io.read_json(str(sentinel)), {"fake": "value"})
+
     def test_untrusted_status_acl_stops_before_network_or_refresh(self):
         self.ide.write_cred(self.cred)
         status = self.root / "catpaw_ide_status.json"
