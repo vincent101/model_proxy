@@ -50,6 +50,23 @@ class CredentialPlatformDispatchTests(unittest.TestCase):
         release.assert_called_once_with(handle)
         self.assertIsNone(getattr(ide._HELD_IDE_LOCK, "handle", None))
 
+    def test_unverified_windows_state_is_not_treated_as_absent(self):
+        backend = Mock()
+        backend.read_json.side_effect = OSError("fake privacy failure")
+        with patch.object(ide, "_windows_credential_io", return_value=backend), \
+             patch.object(ide.os, "name", "nt"):
+            with self.assertRaises(OSError):
+                ide.load_status()
+            with self.assertRaises(OSError):
+                ide.read_cred("fake-path")
+
+    def test_missing_windows_credential_is_still_reported_missing(self):
+        backend = Mock()
+        backend.read_json.side_effect = FileNotFoundError("fake missing")
+        with patch.object(ide, "_windows_credential_io", return_value=backend), \
+             patch.object(ide.os, "name", "nt"):
+            self.assertIsNone(ide.read_cred("fake-path"))
+
 
 if __name__ == "__main__":
     unittest.main()

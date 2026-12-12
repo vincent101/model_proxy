@@ -262,7 +262,7 @@ cooldown（凭据问题不是上游故障，写冷却会误伤 failover）；CLI
 **准备**
 
 - Python 3.10+（纯标准库）、可完成内网 SSO 的帐号与网络、本机浏览器。
-- 上面的 `catpaw-ide` 组件（3 个文件）。
+- 上面的 `catpaw-ide` 组件（认证入口及其依赖文件）。
 - 本平台桥库，见[桥库从哪来](#桥库从哪来)。
 
 **首次登录（一次）**
@@ -309,8 +309,17 @@ python3 "$K/catpaw_ide_session.py" --check  # 只读探测，不刷新
 **与 keeper 共存**：同一份凭据与状态只能有一个维护模式。装了 keeper 的机器不要另设定时手动刷新；
 切手动前先停掉写该状态的 launchd 作业并等在途动作结束。锁只保证不并发，不能让两处交替刷新。
 
-**Windows**：登录是人工打开打印的 URL；`osascript` 只用于桌面通知，缺它不影响结果。但脚本仍含
-POSIX 写盘与权限处理，这条链路尚未在 Windows 验收——DLL 能加载不代表登录可用。
+**Windows**：使用同一认证入口，不需要独立的 Windows 包装脚本：
+
+```powershell
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py --login
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py --check
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py
+```
+
+登录仍需人工打开打印的 URL；不要分享登录 URL 或凭据。Windows 写入要求本机固定 NTFS、
+可核验的私有 ACL 和可用的目录同步；无法验证时停止，不自动修改已有 ACL。模拟凭据的
+Windows CI 通过不等于本机真实 SSO 已验收，首次使用仍须在目标机器检查。
 
 #### 不装 keeper 时的 catpaw-cli
 

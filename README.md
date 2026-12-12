@@ -119,6 +119,7 @@ if exist config\model_proxy_config.json (echo 配置已存在，未覆盖) else 
    - 只有 `catpaw-ide` 需要脚本，已随仓库内置在 `vendor/mtsso_keeper/`（只读快照，不含凭据、
      不含守护进程、不含保鲜工具）；`catpaw-cli` 什么都不缺。只有本仓库、没有 keeper 源码也能用，
      见 [不装 keeper 也能用](docs/CONFIG.md#不装-keeper-也能用)。
+   - Windows 与 macOS 使用同一认证入口；Windows 的本机文件系统与 ACL 要求见该说明。
    - macOS 自动维护：先手动登录一次，再按 `mtsso_keeper` 的 README 安装 launchd 作业；
      守护不能代替首次登录。
 

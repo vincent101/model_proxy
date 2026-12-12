@@ -17,7 +17,7 @@ python3 scripts/vendor_mtsso_keeper.py --check
 | protocol | 凭据从哪来 | 本目录需要什么 |
 |---|---|---|
 | `catpaw-cli`（mcli 网关） | mc CLI 自己登录时写 `~/.config/mcopilot-cli/.config.yaml` | **什么都不需要** |
-| `catpaw-ide`（CatPaw IDE） | OIDC，没有第二条产出途径 | `catpaw_ide_session.py` + `file_lock.py` + `mtsso_core.py` |
+| `catpaw-ide`（CatPaw IDE） | OIDC，没有第二条产出途径 | `catpaw_ide_session.py` + 通用依赖 + Windows 权限/写盘模块 |
 
 `catpaw-cli`：**本机 mc CLI 登录过就能用，零脚本**。
 
@@ -42,7 +42,19 @@ python3 "$K/catpaw_ide_session.py"            # 不可用时才刷新
 ```
 
 凭据写到 `~/.mtsso_keeper/catpaw_ide_session.json`（状态、候选、锁、备份也在
-`~/.mtsso_keeper/`，目录 0700）。**这个目录不进项目、不进 git、不分享。**
+`~/.mtsso_keeper/`；POSIX 使用私有权限，Windows 校验私有 ACL）。**这个目录不进项目、不进 git、不分享。**
+
+Windows 在 modelproxy 根目录使用同一个入口：
+
+```powershell
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py --login
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py --check
+py -3 vendor\mtsso_keeper\catpaw_ide_session.py
+```
+
+`windows_credential_io.py` 和 `windows_credential_acl.py` 只在 Windows 加载，负责私有 ACL、
+写盘和目录同步；不改动登录或刷新状态机。只支持本机固定 NTFS，已有目录/文件的 ACL
+无法验证时停止，不自动修改。模拟测试不代表真实 SSO 已验收。
 
 不装 keeper 时的节奏：首次 `--login` 一次；之后凭据有效期内（实测 72h）无需动作。
 到期或上游返回 401/403 时跑一次无参命令。因为没人在后台续期，**不能指望「一次登录
