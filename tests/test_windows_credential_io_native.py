@@ -60,6 +60,20 @@ class WindowsCredentialIOTests(unittest.TestCase):
         self.assertEqual(self.ide.read_cred()["refreshToken"], "fake-refresh-login")
         self.assertFalse((self.root / "catpaw_ide_pending.json").exists())
 
+    def test_check_reads_only_and_does_not_refresh(self):
+        self.ide.write_cred(self.cred)
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in self.root.iterdir() if p.is_file()}
+        whoami = {"subject": "fake-user", "issuedAt": 1800000000, "expire": 1800003600}
+        with patch.object(self.ide.time, "time", return_value=1800000100), \
+             patch.object(self.ide, "whoami", return_value=whoami), \
+             patch.object(self.ide, "refresh", side_effect=AssertionError("refresh forbidden")):
+            result = self.ide.check()
+        after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                 for p in self.root.iterdir() if p.is_file()}
+        self.assertEqual(result.verdict, "healthy")
+        self.assertEqual(after, before)
+
     def test_fake_expired_credential_refreshes_once_and_recovers_pending(self):
         now = 1800000000
         expired = dict(self.cred, issuedAt=now - 1000, expire=now - 1)
