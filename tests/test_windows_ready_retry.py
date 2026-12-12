@@ -78,7 +78,36 @@ class ReadyRetryTests(unittest.TestCase):
     def test_defaults_keep_lock_timeout_separate(self):
         control = wc.WindowsControl(ROOT, config_path=CONFIG)
         self.assertEqual((control.lock_timeout, control.startup_timeout, control.serve_timeout),
-                         (15.0, 240.0, 60.0))
+                         (15.0, 360.0, 60.0))
+
+    def test_slow_starting_instance_gets_360_second_default_budget(self):
+        self.control = wc.WindowsControl(ROOT, config_path=CONFIG, out=self.out)
+        starting = dict(RECORD, state="STARTING")
+        observations = [0]
+
+        def read_active():
+            observations[0] += 1
+            if observations[0] == 1:
+                return None
+            return RECORD if self.clock >= 250.0 else starting
+
+        def advance(_seconds):
+            self.clock += 1.0
+
+        with patch.object(self.control, "_active", side_effect=read_active), \
+             patch.object(self.control, "_locator_hint", return_value=True), \
+             patch.object(self.control, "_probe_start_locks"), \
+             patch.object(self.control, "_probe_port"), \
+             patch.object(self.control, "_match_listener"), \
+             patch.object(self.control, "_request") as request, \
+             patch.object(wc.subprocess, "Popen", return_value=self.child), \
+             patch.object(wc.uuid, "uuid4", return_value=SimpleNamespace(hex=RECORD["instance_nonce"])), \
+             patch.object(wc.time, "monotonic", side_effect=lambda: self.clock), \
+             patch.object(wc.time, "sleep", side_effect=advance):
+            self.control._on_locked(PATHS, RECORD["listen"])
+        self.assertGreaterEqual(self.clock, 250.0)
+        request.assert_called_once_with(RECORD, PATHS, "status")
+        self.assertIn("started and verified", self.out.getvalue())
 
 
 class RequestTimeoutTests(unittest.TestCase):

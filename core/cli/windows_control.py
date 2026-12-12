@@ -386,7 +386,7 @@ class WindowsControl:
     def __init__(self, root: str | os.PathLike[str], *, authority: Any = None,
                  config_path: str | os.PathLike[str] | None = None,
                  lock_timeout: float = 15.0,
-                 startup_timeout: float = 240.0, stop_timeout: float = 8.0,
+                 startup_timeout: float = 360.0, stop_timeout: float = 8.0,
                  serve_timeout: float = 60.0,
                  request_timeout: float = 5.0, out=None, err=None,
                  terminal_in=None, terminal_out=None):
@@ -406,10 +406,9 @@ class WindowsControl:
         # 三个超时语义不同，不可合并：
         #   lock_timeout    等 control.lock；别的实例持锁时应尽快报错，不能跟随
         #                   启动超时一起放大（否则 on/off 会莫名卡数分钟）。
-        #   startup_timeout 子进程从 spawn 到写 READY；Windows 全链 ACL 核验慢，
-        #                   实测约 150 秒（mac 约 5 秒）。
+        #   startup_timeout 从 spawn 后等待 READY；慢机器实测 240 秒仍不足。
         #   serve_timeout   READY 到能应答控制请求；服务在此窗口内还要跑一轮
-        #                   迁移守卫复核，实测约 12.6 秒。
+        #                   迁移守卫复核，实测可超过 25 秒。
         self.lock_timeout = float(lock_timeout)
         self.startup_timeout = float(startup_timeout)
         self.stop_timeout = float(stop_timeout)
