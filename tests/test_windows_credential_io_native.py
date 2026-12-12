@@ -89,6 +89,32 @@ class WindowsCredentialIOTests(unittest.TestCase):
         self.assertEqual(self.ide.read_cred(), self.cred)
         self.assertEqual(list(self.root.glob("catpaw_ide_session.json.tmp.*")), [])
 
+    def test_unchanged_credential_does_not_create_extra_backup(self):
+        self.ide.write_cred(self.cred)
+        self.ide.write_cred(self.cred)
+        backup_dir = self.root / "backups" / "catpaw_ide"
+        self.assertFalse(backup_dir.exists())
+        self.assertEqual(self.ide.read_cred(), self.cred)
+
+    def test_post_replace_flush_failure_never_deletes_committed_target(self):
+        self.ide.write_cred(self.cred)
+        changed = dict(self.cred, accessToken="fake-new")
+        original_sync = self.io.sync_dir
+        calls = []
+
+        def fail_after_replace(path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("fake directory flush failure")
+            return original_sync(path)
+
+        with patch.object(self.io, "sync_dir", side_effect=fail_after_replace):
+            with self.assertRaises(OSError):
+                self.io.atomic_json(str(self.path), changed, None,
+                                    self.ide._read_json, self.ide.GenerationConflict)
+        self.assertEqual(self.ide.read_cred(), changed)
+        self.assertEqual(list(self.root.glob("catpaw_ide_session.json.tmp.*")), [])
+
     def test_hardlinked_credential_is_not_accepted(self):
         self.ide.write_cred(self.cred)
         os.link(self.path, self.root / "fake-hardlink")
