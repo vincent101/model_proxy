@@ -24,6 +24,7 @@ class RecordFS(ConfigFS):
         self.fail_code = None
         self.fail_only_replace = False
         self.post_acl_change = False
+        self.post_auto_inherited = False
         self.post_data_change = False
         self.post_attribute_change = False
         self.post_other_role = None
@@ -67,6 +68,8 @@ class RecordFS(ConfigFS):
         if replace and target not in self.objects:
             raise win._error(2, operation="replace")
         self.objects[target] = self.objects.pop(source)
+        if self.post_auto_inherited:
+            self.objects[target]["control"] |= 0x0400
         if self.post_acl_change:
             self.objects[target]["control"] ^= 0x1000
         if self.post_data_change:
@@ -152,6 +155,33 @@ class WindowsRecordCommitTests(unittest.TestCase):
         self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), changed)
         self.assertEqual(self.anchor.snapshot, self.legacy.snapshot)
         discovery.verify_held_instance_locks(self.anchor, self.legacy)
+
+    def test_replace_accepts_added_auto_inherited_but_keeps_raw_evidence(self):
+        self.write()
+        self.fs.post_auto_inherited = True
+        changed = dict(self.install, initialization_source="fake updated")
+        self.write(changed)
+        path = self.STATE + r"\install.json"
+        self.assertEqual(self.fs.objects[path]["control"], 0x9404)
+        self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), changed)
+        fresh = discovery.inspect_runtime_identities(self.ROOT, self.paths)
+        protection = fresh.windows_dict()["install.json"].components[-1].observation.protection
+        self.assertIn(b"37892", protection)  # 0x9404 remains in raw observation
+        discovery.verify_held_instance_locks(self.anchor, self.legacy)
+
+    def test_first_create_does_not_allow_control_bit_change(self):
+        self.fs.post_auto_inherited = True
+        with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+            self.write()
+        self.assertEqual(caught.exception.code, "record_postcheck_failed")
+
+    def test_replace_does_not_allow_auto_inherited_plus_protection_change(self):
+        self.write()
+        self.fs.post_auto_inherited = True
+        self.fs.post_acl_change = True  # flip SE_DACL_PROTECTED
+        with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+            self.write(dict(self.install, initialization_source="next"))
+        self.assertEqual(caught.exception.code, "record_postcheck_failed")
 
     def assert_replace_failure(self, code):
         self.write()

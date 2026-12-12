@@ -1611,6 +1611,7 @@ def _windows_record_recovery(target, source, original, replacement, winerror):
 
 def _windows_record_snapshot_changed(before, after, name, replacement):
     from core.platform_lock import _windows_same_components
+    from core.windows_paths import same_replaced_file_protection
     old, new = before.windows_dict(), after.windows_dict()
     if old.keys() != new.keys():
         return False
@@ -1634,7 +1635,18 @@ def _windows_record_snapshot_changed(before, after, name, replacement):
             or first.components[-1].name != second.components[-1].name):
         return False
     # Path backend protection excludes file ID and includes owner/DACL/token.
-    return first.components[-1].observation.protection == result.protection
+    return same_replaced_file_protection(
+        first.components[-1].observation.protection, result.protection)
+
+
+def _windows_replaced_record_protection_matches(before, after):
+    """Compare captured ACLs after ReplaceFileW without discarding evidence."""
+    from core.windows_acl import replacefile_control_equivalent
+    if type(before) is not tuple or type(after) is not tuple or len(before) != 8 or len(after) != 8:
+        return False
+    return (before[:2] == after[:2]
+            and replacefile_control_equivalent(before[2], after[2])
+            and before[3:] == after[3:])
 
 
 def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -> None:
@@ -1781,8 +1793,11 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
             after_read = _windows_read_raw_record(target)
             expected_protection = original.protection if original is not None else source.protection
             expected_attributes = original.identity.attributes if original is not None else source.identity.attributes
+            protection_matches = (after_read is not None and
+                (_windows_replaced_record_protection_matches(expected_protection, after_read.protection)
+                 if original is not None else after_read.protection == expected_protection))
             if (after_read is None or after_read.marker[:2] != source.marker[:2]
-                    or after_read.data != data or after_read.protection != expected_protection
+                    or after_read.data != data or not protection_matches
                     or after_read.identity.attributes != expected_attributes
                     or _windows_read_raw_record(temp) is not None):
                 raise PreflightError("record_postcheck_failed", "Record committed but verification failed")

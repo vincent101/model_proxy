@@ -188,6 +188,10 @@ model_proxy_cli.bat install
 model_proxy_cli.bat status
 ```
 
+Windows 启动时会核验路径与 ACL，首次启动或磁盘较慢时可能需要几分钟。
+若 `on` 报 `startup_unconfirmed`，子进程仍可能继续启动；不要立即反复执行 `on`
+或强制结束进程，先稍等并用 `status` 确认。
+
 `install` 是接线，不安装客户端程序。选择 Claude、对应 client token，审阅脱敏预览并确认；无候选时见[筛选与手配](#接入其他客户端或手动配置)。完全退出并重启 Claude Code，发送一条最小消息并等待完整回答，然后查同一请求：
 
 ```bash

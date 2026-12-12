@@ -43,6 +43,7 @@ FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 INHERIT_ONLY_ACE = 0x08
 INHERITED_ACE = 0x10
+SE_DACL_AUTO_INHERITED = 0x0400
 _SYSTEM = bytes.fromhex("010100000000000512000000")
 _ADMINISTRATORS = bytes.fromhex("01020000000000052000000020020000")
 _BUILTIN_USERS = bytes.fromhex("01020000000000052000000021020000")
@@ -97,6 +98,20 @@ class ACLEvidence:
     required_access: int
     observation: Observation = field(repr=False)
     policy: str = "private"
+
+
+def replacefile_control_equivalent(before: int, after: int) -> bool:
+    """Accept only the auto-inherited bit being added by ReplaceFileW.
+
+    This is exclusively for a verified record replacement's postcheck. Raw
+    observations and every other protection check retain the exact bits.
+    """
+    if type(before) is not int or type(after) is not int:
+        return False
+    return before == after or (
+        not (before & SE_DACL_AUTO_INHERITED)
+        and after == (before | SE_DACL_AUTO_INHERITED)
+    )
 
 
 def _valid_sid(sid: bytes) -> bool:

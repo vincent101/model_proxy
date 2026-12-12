@@ -385,7 +385,9 @@ class WindowsControl:
     """Windows lifecycle with read-only preflight for unstarted instances."""
     def __init__(self, root: str | os.PathLike[str], *, authority: Any = None,
                  config_path: str | os.PathLike[str] | None = None,
-                 startup_timeout: float = 15.0, stop_timeout: float = 8.0,
+                 lock_timeout: float = 15.0,
+                 startup_timeout: float = 240.0, stop_timeout: float = 8.0,
+                 serve_timeout: float = 60.0,
                  request_timeout: float = 5.0, out=None, err=None,
                  terminal_in=None, terminal_out=None):
         try:
@@ -396,12 +398,22 @@ class WindowsControl:
             raise WindowsControlError("configuration_invalid") from None
         if not _local_absolute(self.root) or not _local_absolute(self.config_path):
             raise WindowsControlError("configuration_invalid")
-        for timeout in (startup_timeout, stop_timeout, request_timeout):
+        for timeout in (lock_timeout, startup_timeout, stop_timeout,
+                        serve_timeout, request_timeout):
             if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
                 raise WindowsControlError("configuration_invalid")
         self.authority = authority  # observations alone cannot authorize control
+        # 三个超时语义不同，不可合并：
+        #   lock_timeout    等 control.lock；别的实例持锁时应尽快报错，不能跟随
+        #                   启动超时一起放大（否则 on/off 会莫名卡数分钟）。
+        #   startup_timeout 子进程从 spawn 到写 READY；Windows 全链 ACL 核验慢，
+        #                   实测约 150 秒（mac 约 5 秒）。
+        #   serve_timeout   READY 到能应答控制请求；服务在此窗口内还要跑一轮
+        #                   迁移守卫复核，实测约 12.6 秒。
+        self.lock_timeout = float(lock_timeout)
         self.startup_timeout = float(startup_timeout)
         self.stop_timeout = float(stop_timeout)
+        self.serve_timeout = float(serve_timeout)
         self.request_timeout = float(request_timeout)
         try:
             self.out = out if out is not None else sys.stdout
@@ -504,7 +516,7 @@ class WindowsControl:
     def _locked(self, paths):
         from core.discovery import inspect_runtime_identities, verify_record_directory
         from core.platform_lock import acquire_lock, LockError
-        deadline = time.monotonic() + max(self.startup_timeout, self.stop_timeout)
+        deadline = time.monotonic() + self.lock_timeout
         while True:
             snapshot = inspect_runtime_identities(self.root, paths, windows_light=True)
             if not snapshot.as_dict()["state_dir"].exists:
@@ -803,7 +815,16 @@ class WindowsControl:
         host = str(ipaddress.ip_address(packed))
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(self.request_timeout)
-            sock.connect((host, port))
+            # 服务发布 READY 后还要跑一轮迁移守卫复核才进 serve_forever（Windows
+            # 实测约 12.6 秒）。该窗口内 connect/send 都会成功但无人应答，超时
+            # 会被折叠成无信息量的 control_failed；这里给出固定错误码，让
+            # _on_locked 能识别并重试，也让人知道是「还没就绪」而不是「坏了」。
+            try:
+                sock.connect((host, port))
+            except (TimeoutError, socket.timeout):
+                raise WindowsControlError("request_timeout") from None
+            except OSError:
+                raise WindowsControlError("request_unavailable") from None
             with windows_process.verify_socket_owner(
                     sock, active["pid"], active["process_start"], active["executable"]) as peer:
                 actual = peer.endpoint
@@ -832,10 +853,13 @@ class WindowsControl:
                                "Connection: close\r\nContent-Length: 0\r\n\r\n").encode("ascii")
                     # Send only on the exact socket whose accepted peer was checked;
                     # no redirects, proxy, reconnection or automatic retry.
-                    sock.sendall(request)
-                    response = http.client.HTTPResponse(sock)
-                    response.begin()
-                    data = response.read(2 * 1024 * 1024 + 1)
+                    try:
+                        sock.sendall(request)
+                        response = http.client.HTTPResponse(sock)
+                        response.begin()
+                        data = response.read(2 * 1024 * 1024 + 1)
+                    except (TimeoutError, socket.timeout):
+                        raise WindowsControlError("request_timeout") from None
                     if len(data) > 2 * 1024 * 1024 or response.length not in (None, 0):
                         raise WindowsControlError("response_unknown")
                     result = json.loads(data.decode("utf-8"))
@@ -915,19 +939,44 @@ class WindowsControl:
                                  close_fds=True, creationflags=flags)
         capture = _capture_startup_stderr(getattr(child, "stderr", None))
         deadline = time.monotonic() + self.startup_timeout
-        while time.monotonic() < deadline:
+        serve_deadline = None
+        ready_record = None
+        while True:
             if child.poll() is not None:
                 raise WindowsControlError("startup_failed", diagnostic=_startup_diagnostic(capture))
+            if time.monotonic() >= (serve_deadline if serve_deadline is not None else deadline):
+                # The detached child may still become ready; do not signal an
+                # unverified process or claim that the attempt had no effect.
+                raise WindowsControlError("startup_unconfirmed")
             # This is only a cheap polling hint, never a readiness proof.
             candidate = self._active() if self._locator_hint() else None
             if candidate is not None and candidate["pid"] == child.pid and candidate["instance_nonce"] == nonce:
                 if candidate["state"] == "READY":
+                    if ready_record is None:
+                        ready_record = candidate
+                        serve_deadline = time.monotonic() + self.serve_timeout
+                    elif candidate != ready_record:
+                        raise WindowsControlError("record_changed")
                     self._match_listener(candidate, listen)
-                    self._request(candidate, paths, "status")
+                    try:
+                        # Only the read-only status request is retried. Each
+                        # attempt verifies the same socket and peer afresh.
+                        self._request(candidate, paths, "status")
+                    except WindowsControlError as exc:
+                        if exc.code != "request_timeout":
+                            raise
+                        remaining = serve_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise WindowsControlError("startup_unconfirmed") from None
+                        time.sleep(min(0.5, remaining))
+                        continue
                     print("model_proxy started and verified.", file=self.out)
                     return
+                if ready_record is not None:
+                    raise WindowsControlError("record_changed")
+            elif ready_record is not None:
+                raise WindowsControlError("record_changed")
             time.sleep(0.1)
-        raise WindowsControlError("startup_unconfirmed")
 
     def _off_locked(self, paths, listen, *, held_control=None, current_listen=None,
                     verify_current=False):
@@ -1163,6 +1212,8 @@ class WindowsControl:
             diagnostic = getattr(exc, "diagnostic", None)
             detail = (f"; child reported {diagnostic}" if type(diagnostic) is str
                       and diagnostic in _STARTUP_DIAGNOSTICS else "")
+            if code == "startup_unconfirmed":
+                detail += "; child may still be running; check status before retrying"
             print(f"Error: {command}: {code}{detail}; state may be unknown.", file=self.err)
             return 1
 

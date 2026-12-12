@@ -12,6 +12,7 @@ privileged/same-user actors, changes after the check, or change-and-revert.
 """
 from __future__ import annotations
 
+import ast
 import ctypes
 import os
 import re
@@ -375,6 +376,27 @@ class PathEvidence:
         # A longer missing suffix has an unobserved final direct parent. No
         # caller may create the final target until that parent is rechecked.
         return len(self.missing) <= 1
+
+
+def same_replaced_file_protection(before: bytes, after: bytes) -> bool:
+    """Compare raw path protection after a verified ReplaceFileW only."""
+    if type(before) is not bytes or type(after) is not bytes:
+        return False
+    if before == after:
+        return True
+    # Path protection is the repr of the fixed 13-field ACL tuple assembled
+    # in observe(). Do not suppress malformed or unrecognized evidence.
+    try:
+        left = ast.literal_eval(before.decode("utf-8"))
+        right = ast.literal_eval(after.decode("utf-8"))
+    except (ValueError, SyntaxError, UnicodeError, RecursionError, MemoryError):
+        return False
+    if type(left) is not tuple or type(right) is not tuple or len(left) != 13 or len(right) != 13:
+        return False
+    from core.windows_acl import replacefile_control_equivalent
+    return (left[:5] == right[:5]
+            and replacefile_control_equivalent(left[5], right[5])
+            and left[6:] == right[6:])
 
 
 # Avoid ambiguous Win32 parsing (device names, ADS, drive-relative/UNC,
