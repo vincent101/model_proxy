@@ -3,10 +3,10 @@
   "component": "mtsso_keeper",
   "source_repo": "NoteVault",
   "source_path": "tools/mtsso_keeper",
-  "source_commit": "b2d7f72ea0f2825514e87002bb8e8977431c4cd3",
-  "source_commit_date": "2026-11-26T21:24:21+08:00",
-  "source_dirty": true,
-  "snapshot_at": "2026-12-13T01:57:36+0800",
+  "source_commit": "bac644d7fd456c02d720197dba01d0a93825ed03",
+  "source_commit_date": "2026-12-13T02:02:45+08:00",
+  "source_dirty": false,
+  "snapshot_at": "2026-12-13T02:03:02+0800",
   "vendored_by": "tools/model_proxy/scripts/vendor_mtsso_keeper.py --sync",
   "components": {
     "catpaw-ide": [
@@ -44,7 +44,5 @@
       "source_mtime": "2026-12-13T01:52:00+0800"
     }
   },
-  "notes": [
-    "快照取自 keeper 工作区（含未提交改动）；keeper 冻结后应重跑 --sync 重新冻结。"
-  ]
+  "notes": []
 }
