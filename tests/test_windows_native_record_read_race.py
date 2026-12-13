@@ -51,15 +51,7 @@ class NativeRecordReadRaceTests(unittest.TestCase):
         self.assertFalse(self.source.exists())
 
     def _open_delete_reservation(self, path):
-        import ctypes
-        # DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES; share read/write/delete.
-        handle = self.api._kernel.CreateFileW(str(path), 0x00030080, 0x7, None,
-                                              3, 0x00200000, None)
-        if handle is None or handle == self.win.INVALID_HANDLE_VALUE:
-            error = OSError("fake fixture reservation failed")
-            error.winerror = ctypes.get_last_error()
-            raise error
-        return handle
+        return self.api.open_replace_reservation(str(path))
 
     def test_delete_reservation_blocks_new_read_but_permits_replace(self):
         # A no-mutation OS reservation is held only on fake fixture files.
@@ -155,6 +147,102 @@ class NativeRecordReadRaceTests(unittest.TestCase):
         self.assertTrue(source.exists())
         self.api.replace_existing(str(target), str(source))
         self.assertEqual(json.loads(target.read_bytes())["state"], "READY")
+
+    def test_record_writer_waits_for_actual_cli_read_before_committing_once(self):
+        from core import discovery, platform_lock
+        from core.cli.windows_control import WindowsControl
+        from core.runtime_paths import PATH_KEYS
+
+        state = self.project / ".runtime"
+        self.api.create_private_directory(str(state), user_sid=self.sid)
+        paths = {key: str(state / (key + ".fake")) for key in PATH_KEYS}
+        snapshot = discovery.inspect_runtime_identities(str(self.project), paths, windows_light=True)
+        anchor = platform_lock.acquire_lock(snapshot, "anchor.lock", create=True)
+        try:
+            legacy = platform_lock.acquire_lock(anchor.snapshot, "lock", create=True, anchor=anchor)
+            try:
+                record = {
+                    "schema": 3, "record": "active", "state": "STARTING",
+                    "project_root": str(self.project), "pid": 4321,
+                    "process_start": {"kind": "windows_filetime", "ticks_100ns": 12345},
+                    "executable": str(self.project / "fake-python.exe"),
+                    "entry": str(self.project / "core" / "cli" / "model_proxy.py"),
+                    "config": str(self.project / "config" / "fake.json"),
+                    "instance_nonce": "a" * 32,
+                    "listen": {"host": "127.0.0.1", "port": 12345},
+                    "runtime_paths": paths,
+                }
+                discovery.write_instance_record(state, "active.json", record, anchor=anchor, legacy=legacy)
+                ready = dict(record, state="READY")
+                control = WindowsControl(str(self.project), config_path=record["config"])
+                reading, release, busy = threading.Event(), threading.Event(), threading.Event()
+                reader_result, writer_result, replacements = {}, {}, []
+                original_read = self.win._NativeAPI.read_all
+                original_reserve = self.win._NativeAPI.open_replace_reservation
+                original_replace = self.win._NativeAPI.replace_existing
+                reader_thread = None
+
+                def gated_read(api, handle, *, max_bytes=None):
+                    if threading.current_thread() is reader_thread:
+                        reading.set()
+                        if not release.wait(60):
+                            raise RuntimeError("fixture reader wait timed out")
+                    return original_read(api, handle, max_bytes=max_bytes)
+
+                def observed_reserve(api, path):
+                    try:
+                        return original_reserve(api, path)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 32:
+                            busy.set()
+                        raise
+
+                def observed_replace(api, target, source):
+                    replacements.append((target, source))
+                    return original_replace(api, target, source)
+
+                def reader():
+                    try:
+                        reader_result["value"] = control._active()
+                    except BaseException as exc:
+                        reader_result["error"] = exc
+
+                def writer():
+                    try:
+                        discovery.write_instance_record(state, "active.json", ready,
+                                                        anchor=anchor, legacy=legacy)
+                        writer_result["success"] = True
+                    except BaseException as exc:
+                        writer_result["error"] = exc
+
+                reader_thread = threading.Thread(target=reader, daemon=True)
+                writer_thread = threading.Thread(target=writer, daemon=True)
+                with patch.object(self.win._NativeAPI, "read_all", new=gated_read), \
+                     patch.object(self.win._NativeAPI, "open_replace_reservation", new=observed_reserve), \
+                     patch.object(self.win._NativeAPI, "replace_existing", new=observed_replace):
+                    try:
+                        reader_thread.start()
+                        self.assertTrue(reading.wait(45), "fixture CLI read did not start: "
+                                        + repr(reader_result.get("error")))
+                        writer_thread.start()
+                        self.assertTrue(busy.wait(45), "writer did not encounter the held reader: "
+                                        + repr(writer_result.get("error")))
+                    finally:
+                        release.set()
+                        reader_thread.join(65)
+                        if writer_thread.ident is not None:
+                            writer_thread.join(65)
+                self.assertFalse(reader_thread.is_alive())
+                self.assertFalse(writer_thread.is_alive())
+                if "error" in writer_result:
+                    raise AssertionError("record write failed") from writer_result["error"]
+                self.assertTrue(writer_result.get("success"))
+                self.assertEqual(len(replacements), 1)
+                self.assertEqual(discovery.read_windows_active(state)["state"], "READY")
+            finally:
+                legacy.close()
+        finally:
+            anchor.close()
 
     def test_cli_active_two_reads_can_observe_starting_then_ready(self):
         from core import discovery

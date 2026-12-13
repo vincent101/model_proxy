@@ -1649,6 +1649,71 @@ def _windows_replaced_record_protection_matches(before, after):
             and before[3:] == after[3:])
 
 
+def _windows_reserve_replace_target(target, original, api, scope, anchor, legacy, *, timeout=15.0):
+    """Wait only for a non-mutating share reservation; never retry a write.
+
+    The held DELETE handle excludes readers that deny delete sharing. Its
+    share-delete flag still permits the subsequent ReplaceFileW. Parent-chain
+    leases and the two instance guards remain held and are checked again.
+    """
+    import time
+    from core import platform_lock as locks, platform_windows as win, windows_acl
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            owner = win.WindowsFileHandle(api.open_replace_reservation(target), api)
+            break
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PreflightError("record_busy", "Record has active readers") from None
+            for lease in scope.values():
+                lease.revalidate()
+            locks._windows_verify_guard(anchor._windows_guard, anchor._windows_lease)
+            locks._windows_verify_guard(legacy._windows_guard, legacy._windows_lease)
+            time.sleep(min(0.1, remaining))
+    try:
+        identity = win.file_identity(owner.handle, backend=api)
+        proof = windows_acl.read_stable_evidence(
+            owner.handle, kind="file", required_access=windows_acl.FILE_GENERIC_READ | 0x00010000)
+        if (identity != original.identity or api.file_marker(owner.handle) != original.marker
+                or win.acl_protection(proof) != original.protection
+                or api.read_all(owner.handle, max_bytes=65536) != original.data
+                or api.file_marker(owner.handle) != original.marker):
+            raise PreflightError("record_changed", "Record changed before reservation")
+        windows_acl.verify_unchanged(owner.handle, proof)
+        return owner
+    except BaseException as exc:
+        try:
+            owner._close_once()
+        except BaseException:
+            raise PreflightError("release_unknown", "Record reservation release unknown") from None
+        raise exc
+
+
+def _windows_verify_reserved_path(target, original, owner, api):
+    """Rebind the pathname to the still-held reservation before replacement."""
+    from core import platform_windows as win, windows_acl
+    current = win.WindowsFileHandle(api.open_replace_reservation(target), api)
+    try:
+        proof = windows_acl.read_stable_evidence(
+            current.handle, kind="file", required_access=windows_acl.FILE_GENERIC_READ | 0x00010000)
+        if (win.file_identity(current.handle, backend=api) != original.identity
+                or api.file_marker(current.handle) != original.marker
+                or win.acl_protection(proof) != original.protection
+                or win.file_identity(owner.handle, backend=api) != original.identity
+                or api.file_marker(owner.handle) != original.marker):
+            raise PreflightError("record_changed", "Reserved record pathname changed")
+        windows_acl.verify_unchanged(current.handle, proof)
+    finally:
+        try:
+            current._close_once()
+        except BaseException:
+            raise PreflightError("release_unknown", "Record path verification release unknown") from None
+
+
 def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -> None:
     import json
     import secrets
@@ -1665,6 +1730,7 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
         post_scope = None
         temp_lease = None
         temp_owner = None
+        reservation_owner = None
         source = None
         original = None
         temp = None
@@ -1780,6 +1846,20 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
             locks._windows_verify_guard(anchor._windows_guard, anchor._windows_lease)
             locks._windows_verify_guard(legacy._windows_guard, legacy._windows_lease)
             api = win._api()
+            if original is not None:
+                reservation_owner = _windows_reserve_replace_target(
+                    target, original, api, scope, anchor, legacy)
+                # Recheck the staging object and the held state after any wait.
+                if _windows_read_raw_record(temp) != source:
+                    raise PreflightError("record_changed", "Staged record changed")
+                for lease in scope.values():
+                    lease.revalidate()
+                locks._windows_verify_guard(anchor._windows_guard, anchor._windows_lease)
+                locks._windows_verify_guard(legacy._windows_guard, legacy._windows_lease)
+                # The reservation permits other delete-sharing opens. Rebind
+                # the current pathname immediately before the native call;
+                # as before this is not an atomic CAS against same-user ABA.
+                _windows_verify_reserved_path(target, original, reservation_owner, api)
             native_attempted = True
             try:
                 if original is None:
@@ -1790,6 +1870,13 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
             except OSError as exc:
                 winerror = getattr(exc, "winerror", None)
                 raise
+            finally:
+                if reservation_owner is not None:
+                    owner, reservation_owner = reservation_owner, None
+                    try:
+                        owner._close_once()
+                    except BaseException:
+                        raise PreflightError("release_unknown", "Record reservation release unknown") from None
             after_read = _windows_read_raw_record(target)
             expected_protection = original.protection if original is not None else source.protection
             expected_attributes = original.identity.attributes if original is not None else source.identity.attributes
@@ -1828,6 +1915,11 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
         if temp_owner is not None and not temp_owner.closed:
             try:
                 temp_owner.close()
+            except BaseException:
+                release_failed = True
+        if reservation_owner is not None:
+            try:
+                reservation_owner._close_once()
             except BaseException:
                 release_failed = True
         for lease in (temp_lease,):
@@ -1871,6 +1963,10 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
             legacy._windows_guard.invalidate()
             raise WindowsRecordCommitError("release_unknown", stage="precommit", temporary_created=temporary_created,
                                             temporary_may_contain_data=temporary_may_contain_data) from None
+        if isinstance(error, PreflightError) and error.code == "record_busy":
+            raise WindowsRecordCommitError("record_busy", stage="precommit", winerror=32,
+                    temporary_created=temporary_created,
+                    temporary_may_contain_data=temporary_may_contain_data) from None
         if isinstance(error, PreflightError) and temporary_created is False:
             raise error
         if isinstance(error, Exception):

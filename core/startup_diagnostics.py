@@ -24,7 +24,7 @@ STARTUP_CODES = frozenset({
     'parent_missing', 'same_identity', 'nested_targets', 'state_conflict', 'invalid_root',
     'unknown_root', 'unknown_path', 'invalid_path', 'invalid_paths', 'invalid_type',
     'legacy_state_unknown', 'record_invalid', 'record_unavailable', 'record_changed',
-    'record_postcheck_failed', 'record_precommit_failed', 'record_commit_unknown',
+    'record_postcheck_failed', 'record_precommit_failed', 'record_commit_unknown', 'record_busy',
     'record_temp_changed', 'record_temp_conflict', 'record_temp_unavailable',
     'record_directory_changed', 'record_volume_changed', 'record_backup_failed',
     'initialization_required', 'initialization_unconfirmed', 'initialization_unverified',
@@ -49,6 +49,13 @@ STARTUP_CODES = frozenset({
 _FIELDS = frozenset({'config', 'listen', 'listen.host', 'listen.port', 'allow_hosts', 'MODEL_PROXY_PORT'})
 _OS_ERRORS = frozenset({'address_in_use', 'permission_denied', 'disk_full', 'file_missing'})
 _CONFIG_FIELDS = re.compile(r'invalid field: top\.cooldown_rules\[[0-9]{1,8}\]\.cooldown_seconds')
+_RECORD_DETAIL = re.compile(
+    r'record stage=(?:precommit|api_failed|reported_success|unknown) '
+    r'winerror=(unknown|[0-9]{1,10}) '
+    r'target=(?:original|replacement|original_changed|replacement_changed|missing|other|unknown) '
+    r'source=(?:original|replacement|original_changed|replacement_changed|missing|other|unknown) '
+    r'old_other_name=(?:unknown|not_assumed) '
+    r'temp_created=(?:True|False|unknown) temp_data=(?:True|False|unknown)')
 
 
 def safe_listen_detail(exc):
@@ -82,6 +89,9 @@ def safe_detail(detail):
         return detail
     if detail.startswith('OS error: ') and detail[10:] in _OS_ERRORS:
         return detail
+    match = _RECORD_DETAIL.fullmatch(detail)
+    if match and (match.group(1) == 'unknown' or int(match.group(1)) <= 0xFFFFFFFF):
+        return detail
     return None
 
 
@@ -100,20 +110,49 @@ def os_error_detail(exc):
     return None
 
 
+class _StartupCapture(tuple):
+    """Three-item legacy view plus bounded, separately tracked READY hint."""
+    def __new__(cls, data, guard, done):
+        obj = super().__new__(cls, (data, guard, done))
+        obj.ready = False
+        obj.eof = False
+        return obj
+
+
 def capture_stderr(stream):
     """Drain a child-owned pipe continuously while retaining at most 8 KiB."""
     if stream is None or not callable(getattr(stream, 'read', None)):
         return None
     data, guard, done = bytearray(), threading.Lock(), threading.Event()
+    capture = _StartupCapture(data, guard, done)
     def drain():
+        pending = bytearray()
+        oversized = False
         try:
             read = getattr(stream, 'read1', None) or stream.read
             while True:
                 chunk = read(4096)
-                if not isinstance(chunk, bytes) or not chunk:
+                if not isinstance(chunk, bytes):
+                    break
+                if not chunk:
+                    capture.eof = True
                     break
                 with guard:
                     data.extend(chunk[:max(0, 8192 - len(data))])
+                # Track only complete short lines. This remains bounded even
+                # if a child writes megabytes before its READY marker.
+                for byte in chunk:
+                    if byte == 10:
+                        if not oversized and bytes(pending).rstrip(b'\r') == b'model_proxy: startup ready':
+                            capture.ready = True
+                        pending.clear()
+                        oversized = False
+                    elif not oversized:
+                        if len(pending) < 128:
+                            pending.append(byte)
+                        else:
+                            pending.clear()
+                            oversized = True
         except Exception:
             pass
         finally:
@@ -123,7 +162,21 @@ def capture_stderr(stream):
                 pass
             done.set()
     threading.Thread(target=drain, daemon=True, name='model-proxy-startup-stderr').start()
-    return data, guard, done
+    return capture
+
+
+def startup_ready(capture):
+    """A closed child pipe carrying the exact fixed READY hint, not proof."""
+    if capture is None:
+        return False
+    data, guard, done = capture
+    if not done.is_set():
+        return False
+    if isinstance(capture, _StartupCapture):
+        return capture.eof and capture.ready
+    with guard:
+        complete = bytes(data).split(b"\n")[:-1]
+    return any(line.rstrip(b"\r") == b"model_proxy: startup ready" for line in complete)
 
 
 def parse_stderr(capture):

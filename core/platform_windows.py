@@ -234,6 +234,20 @@ class _NativeAPI:
             raise _error(ctypes.get_last_error(), operation="open")
         return handle
 
+    def open_replace_reservation(self, path: str) -> int:
+        """Reserve existing target for replace without modifying it.
+
+        Request DELETE so no new no-delete-sharing readers can open this file;
+        share DELETE ourselves so ReplaceFileW can still replace the target.
+        An existing reader causes a sharing violation before any write attempt.
+        """
+        attributes = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, False)
+        handle = self._kernel.CreateFileW(path, 0x80000000 | 0x00010000, 0x1 | 0x2 | 0x4,
+                                          ctypes.byref(attributes), 3, 0x00200000, None)
+        if handle is None or handle == INVALID_HANDLE_VALUE:
+            raise _error(ctypes.get_last_error(), operation="reserve")
+        return handle
+
     def file_marker(self, handle: int) -> tuple:
         info = self.file_info(handle)
         basic = FILE_BASIC_INFO()

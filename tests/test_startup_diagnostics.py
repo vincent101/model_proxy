@@ -142,6 +142,48 @@ class StartupDiagnosticTests(unittest.TestCase):
             self.assertIn('stage=' + stage, err.getvalue())
             self.assertIn('child may still be running; check status', err.getvalue())
 
+    def test_record_failure_forwards_only_fixed_recovery_metadata(self):
+        from core.discovery import WindowsRecordCommitError, WindowsRecordRecovery
+        failure = WindowsRecordCommitError("record_commit_unknown", stage="api_failed", winerror=32,
+            recovery=WindowsRecordRecovery("original", "replacement", "not_assumed"),
+            temporary_created=True, temporary_may_contain_data=True)
+        err = io.StringIO()
+        with mock.patch.object(server.os, 'name', 'nt'), mock.patch.object(server.sys, 'platform', 'win32'), \
+             mock.patch.object(server, '_windows_main', side_effect=failure), redirect_stderr(err):
+            with self.assertRaises(SystemExit):
+                server.main()
+        code, detail = diag.parse_stderr(diag.capture_stderr(io.BytesIO(err.getvalue().encode())))
+        self.assertEqual(code, "record_commit_unknown")
+        self.assertIn("stage=api_failed winerror=32", detail)
+        self.assertIn("target=original source=replacement", detail)
+        self.assertIsNone(diag.safe_detail(detail + " FAKE_SECRET"))
+        self.assertIsNone(diag.safe_detail(detail.replace("winerror=32", "winerror=9999999999")))
+
+    def test_ready_hint_requires_closed_pipe_and_a_complete_exact_frame(self):
+        import threading
+        data = bytearray(b"model_proxy: startup ready\n")
+        done = threading.Event()
+        capture = (data, threading.Lock(), done)
+        self.assertFalse(diag.startup_ready(capture))
+        done.set()
+        self.assertTrue(diag.startup_ready(capture))
+        for raw in (b"model_proxy: startup ready", b"prefix model_proxy: startup ready\n",
+                    b"model_proxy: startup ready SECRET\n", b"model_proxy: startup failed (unexpected_error)\n"):
+            cap = diag.capture_stderr(io.BytesIO(raw))
+            cap[2].wait(2)
+            self.assertFalse(diag.startup_ready(cap))
+
+    def test_ready_hint_survives_noisy_bounded_capture(self):
+        raw = b'x' * 20000 + b'\nmodel_proxy: startup ready\n'
+        cap = diag.capture_stderr(io.BytesIO(raw))
+        self.assertTrue(cap[2].wait(2))
+        self.assertLessEqual(len(cap[0]), 8192)
+        self.assertTrue(diag.startup_ready(cap))
+        # A suffix of an oversized line is not a complete frame.
+        bad = diag.capture_stderr(io.BytesIO(b'x' * 1000 + b'model_proxy: startup ready\n'))
+        self.assertTrue(bad[2].wait(2))
+        self.assertFalse(diag.startup_ready(bad))
+
     def test_unknown_diagnostic_type_is_not_printed(self):
         err = io.StringIO()
         c = wc.WindowsControl(ROOT, config_path=CONFIG, out=io.StringIO(), err=err)

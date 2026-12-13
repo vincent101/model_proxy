@@ -4882,6 +4882,10 @@ def main():
         diagnostic_detail = (safe_listen_detail(exc) if isinstance(exc, ListenConfigError)
                              else safe_detail(getattr(exc, "detail", None)) if isinstance(exc, RuntimePathsError)
                              else os_error_detail(exc) if isinstance(exc, OSError) else None)
+        if os.name == "nt":
+            from core.discovery import WindowsRecordCommitError
+            if isinstance(exc, WindowsRecordCommitError):
+                diagnostic_detail = safe_detail("record " + _windows_record_error_detail(exc).removeprefix(": "))
         if diagnostic_detail:
             print(f"model_proxy: startup detail ({diagnostic_detail})", file=sys.stderr)
         raise SystemExit(1) from None
@@ -5690,6 +5694,19 @@ def _run_server(config_path, listen_cfg, anchor, legacy, *, initial_private=None
             raise
 
 
+def _signal_windows_startup_ready():
+    """Emit a fixed non-authoritative hint only after READY postchecks."""
+    if os.name != "nt" or os.environ.get("MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE") != "1":
+        return
+    try:
+        # A controller may have timed out and closed its read end. Write
+        # directly so a broken pipe cannot leave buffered bytes that cause the
+        # subsequent stderr-detach flush to abort an otherwise healthy child.
+        os.write(sys.stderr.fileno(), b"model_proxy: startup ready\n")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def _close_windows_startup_diagnostic_pipe():
     """Return a controller-launched service's stderr to NUL before serving.
 
@@ -6070,6 +6087,7 @@ def _run_bound_server(server, config_path, listen_cfg, config_store, state_dir, 
              "on" if listen_cfg["host_check_enabled"] else "off",
              len(listen_cfg["allow_hosts"]))
     if windows_light:
+        _signal_windows_startup_ready()
         _close_windows_startup_diagnostic_pipe()
     elif sys.platform == "darwin" and os.environ.pop("MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE", None) == "1":
         # A diagnostic pipe must not remain open for the service lifetime.

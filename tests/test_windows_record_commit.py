@@ -31,6 +31,7 @@ class RecordFS(ConfigFS):
         self.unsafe_temp_acl = False
         self.bad_temp_close = False
         self.write_calls = []
+        self.reservation_handles = set()
 
     def _open(self, path, typ, create=False):
         handle = super()._open(path, typ, create)
@@ -42,6 +43,17 @@ class RecordFS(ConfigFS):
                 self.close_fail.add(handle)
         return handle
 
+    def open_replace_reservation(self, path):
+        handle = self._open(path, "replace-reservation")
+        self.reservation_handles.add(handle)
+        return handle
+
+    def close(self, handle):
+        try:
+            return super().close(handle)
+        finally:
+            self.reservation_handles.discard(handle)
+
     def write_all_and_flush(self, handle, data):
         self.write_calls.append(handle)
         obj = self.handles[handle][1]
@@ -50,7 +62,8 @@ class RecordFS(ConfigFS):
         obj["change"] = obj.get("change", 2000) + 100
 
     def _assert_no_target_or_source_handles(self, target, source):
-        if any(path in (target, source) for path, _ in self.handles.values()):
+        if any(path in (target, source) and handle not in self.reservation_handles
+               for handle, (path, _) in self.handles.items()):
             raise AssertionError("rename while a no-delete-sharing file handle is open")
 
     def _commit(self, target, source, replace):
@@ -204,6 +217,40 @@ class WindowsRecordCommitTests(unittest.TestCase):
     def test_replace_1176_reports_missing_and_replacement(self): self.assert_replace_failure(1176)
     def test_replace_1177_reports_unknown_old_and_changed_replacement(self): self.assert_replace_failure(1177)
     def test_replace_other_error_still_observes_both_names(self): self.assert_replace_failure(5)
+
+    def test_busy_reservation_waits_before_one_commit(self):
+        self.write()
+        open_reservation = self.fs.open_replace_reservation
+        attempts = []
+        def transient_busy(path):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise win._error(32, operation="reserve")
+            return open_reservation(path)
+        with patch.object(self.fs, "open_replace_reservation", side_effect=transient_busy), \
+             patch("time.sleep"):
+            self.write(dict(self.install, initialization_source="next"))
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual([item[0] for item in self.fs.commit_calls], ["new", "replace"])
+        self.assertFalse(locks._windows_release_unknown)
+
+    def test_busy_reservation_timeout_never_attempts_native_replace(self):
+        self.write()
+        original = discovery._windows_reserve_replace_target
+        def no_wait(*args, **kwargs):
+            return original(*args, **kwargs, timeout=0)
+        with patch.object(self.fs, "open_replace_reservation", side_effect=win._error(32, operation="reserve")), \
+             patch.object(discovery, "_windows_reserve_replace_target", side_effect=no_wait):
+            with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+                self.write(dict(self.install, initialization_source="next"))
+        self.assertEqual((caught.exception.code, caught.exception.stage, caught.exception.winerror),
+                         ("record_busy", "precommit", 32))
+        self.assertEqual([item[0] for item in self.fs.commit_calls], ["new"])
+        self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), self.install)
+        self.assertFalse(locks._windows_release_unknown)
+
+    def test_native_sharing_error_is_not_retried_after_replace_attempt(self):
+        self.assert_replace_failure(32)
 
     def test_partial_temp_write_reports_data_and_does_not_commit(self):
         def partial(handle, data):

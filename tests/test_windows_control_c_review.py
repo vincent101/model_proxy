@@ -479,6 +479,30 @@ class StartupDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('C:/private', control.err.getvalue())
         self.assertEqual(control.out.getvalue(), '')
 
+    def test_ready_signal_then_detach_is_exact_and_controller_owned(self):
+        script = ("import os,sys; from core import server; "
+                  "os.environ['MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE']='1'; "
+                  "server.os.name='nt'; server._signal_windows_startup_ready(); "
+                  "server._close_windows_startup_diagnostic_pipe(); print('OK')")
+        child = subprocess.Popen([sys.executable, '-B', '-c', script], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        out, err = child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0, err)
+        self.assertEqual(out.strip(), b'OK')
+        self.assertEqual(err.splitlines(), [b'model_proxy: startup ready'])
+
+    def test_closed_controller_pipe_does_not_fail_service_ready(self):
+        script = ("import os,sys; from core import server; "
+                  "r,w=os.pipe(); os.close(r); os.dup2(w,sys.stderr.fileno()); os.close(w); "
+                  "os.environ['MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE']='1'; "
+                  "server.os.name='nt'; server._signal_windows_startup_ready(); "
+                  "server._close_windows_startup_diagnostic_pipe(); print('OK')")
+        child = subprocess.Popen([sys.executable, '-B', '-c', script], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        out, err = child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0, err)
+        self.assertEqual(out.strip(), b'OK')
+
     def test_success_pipe_is_detached_without_changing_parent_stderr(self):
         # The child is ours.  Exercise the real dup2 path only in that child.
         script = ("import os,sys; from core import server; "

@@ -28,7 +28,7 @@ from core import windows_process
 from core.runtime_paths import PATH_KEYS
 from core.startup_diagnostics import (STARTUP_CODES as _STARTUP_DIAGNOSTICS,
     capture_stderr as _capture_startup_stderr, parse_stderr as _parse_startup_stderr,
-    safe_detail, safe_listen_detail)
+    startup_ready as _startup_ready, safe_detail, safe_listen_detail)
 
 
 class WindowsControlError(RuntimeError):
@@ -892,6 +892,7 @@ class WindowsControl:
         deadline = time.monotonic() + self.startup_timeout
         serve_deadline = None
         ready_record = None
+        startup_hint = False
         while True:
             if child.poll() is not None:
                 diagnostic, diagnostic_detail = _parse_startup_stderr(capture)
@@ -902,8 +903,26 @@ class WindowsControl:
                 # unverified process or claim that the attempt had no effect.
                 raise WindowsControlError("startup_unconfirmed", stage=(
                     "waiting_for_response" if serve_deadline is not None else "waiting_for_ready"))
-            # This is only a cheap polling hint, never a readiness proof.
-            candidate = self._active() if self._locator_hint() else None
+            # The service closes this pipe only after publishing and checking
+            # READY. The fixed hint merely permits an observation: the record,
+            # child identity and connected peer still need independent proof.
+            # Avoid holding active.json handles while the child replaces it.
+            if not startup_hint:
+                if not _startup_ready(capture):
+                    time.sleep(0.1)
+                    continue
+                startup_hint = True
+            from core.discovery import PreflightError
+            try:
+                candidate = self._active() if self._locator_hint() else None
+            except PreflightError as exc:
+                if exc.code != "records_changed" or ready_record is not None:
+                    raise
+                # Before an initial READY is accepted, an inconsistent pair
+                # is just a wait observation; no process or credential action
+                # is allowed without a fresh complete proof.
+                time.sleep(0.1)
+                continue
             if candidate is not None and candidate["pid"] == child.pid and candidate["instance_nonce"] == nonce:
                 if candidate["state"] == "READY":
                     if ready_record is None:

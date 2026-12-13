@@ -39,6 +39,7 @@ class ReadyRetryTests(unittest.TestCase):
             patch.object(wc.uuid, "uuid4", return_value=SimpleNamespace(hex=RECORD["instance_nonce"])),
             patch.object(wc.time, "monotonic", side_effect=lambda: self.clock),
             patch.object(wc.time, "sleep", side_effect=self.sleep),
+            patch.object(wc, "_startup_ready", return_value=True),
         ]
         with contextlib.ExitStack() as stack:
             mocks = [stack.enter_context(item) for item in patches]
@@ -70,16 +71,57 @@ class ReadyRetryTests(unittest.TestCase):
                            records=[None, RECORD, changed])
         self.assertEqual(caught.exception.code, "record_changed")
 
-    def test_transient_records_changed_aborts_on_while_child_is_live(self):
-        # Current behavior: a STARTING->READY transition between the two
-        # protected reads escapes the poll loop; it must not signal the child.
+    def test_transient_records_changed_waits_for_fresh_verified_record(self):
         transition = PreflightError("records_changed", "fixture transition")
-        with self.assertRaises(PreflightError) as caught:
-            self.run_start([], records=[None, transition])
-        self.assertEqual(caught.exception.code, "records_changed")
+        request = self.run_start([None], records=[None, transition, RECORD])
+        request.assert_called_once()
+        self.assertIn("started and verified", self.out.getvalue())
         self.child.terminate.assert_not_called()
         self.child.kill.assert_not_called()
-        self.assertNotIn("started and verified", self.out.getvalue())
+
+    def test_persistent_records_changed_times_out_without_signalling(self):
+        transition = PreflightError("records_changed", "fixture transition")
+        with self.assertRaises(wc.WindowsControlError) as caught:
+            self.run_start([], records=[None] + [transition] * 70)
+        self.assertEqual(caught.exception.code, "startup_unconfirmed")
+        self.child.terminate.assert_not_called()
+        self.child.kill.assert_not_called()
+
+    def test_no_record_read_before_child_ready_hint(self):
+        observations = []
+        def active():
+            observations.append(self.clock)
+            return None if len(observations) == 1 else RECORD
+        with patch.object(self.control, "_active", side_effect=active), \
+             patch.object(self.control, "_locator_hint", return_value=True), \
+             patch.object(self.control, "_probe_start_locks"), \
+             patch.object(self.control, "_probe_port"), \
+             patch.object(self.control, "_match_listener"), \
+             patch.object(self.control, "_request") as request, \
+             patch.object(wc.subprocess, "Popen", return_value=self.child), \
+             patch.object(wc.uuid, "uuid4", return_value=SimpleNamespace(hex=RECORD["instance_nonce"])), \
+             patch.object(wc.time, "monotonic", side_effect=lambda: self.clock), \
+             patch.object(wc.time, "sleep", side_effect=self.sleep), \
+             patch.object(wc, "_startup_ready", side_effect=lambda _: self.clock >= 1.0):
+            self.control._on_locked(PATHS, RECORD["listen"])
+        self.assertEqual(len(observations), 2)  # one pre-spawn and one after hint
+        self.assertGreaterEqual(observations[1], 1.0)
+        request.assert_called_once()
+
+    def test_missing_ready_hint_times_out_without_post_spawn_record_read(self):
+        with patch.object(self.control, "_active", return_value=None) as active, \
+             patch.object(self.control, "_probe_start_locks"), \
+             patch.object(self.control, "_probe_port"), \
+             patch.object(wc.subprocess, "Popen", return_value=self.child), \
+             patch.object(wc.time, "monotonic", side_effect=lambda: self.clock), \
+             patch.object(wc.time, "sleep", side_effect=self.sleep), \
+             patch.object(wc, "_startup_ready", return_value=False):
+            with self.assertRaises(wc.WindowsControlError) as caught:
+                self.control._on_locked(PATHS, RECORD["listen"])
+        self.assertEqual(caught.exception.code, "startup_unconfirmed")
+        active.assert_called_once()  # only the initial pre-spawn check
+        self.child.terminate.assert_not_called()
+        self.child.kill.assert_not_called()
 
     def test_child_exit_during_retry_is_not_reported_success(self):
         self.child.poll.side_effect = [None, 1]
@@ -115,7 +157,8 @@ class ReadyRetryTests(unittest.TestCase):
              patch.object(wc.subprocess, "Popen", return_value=self.child), \
              patch.object(wc.uuid, "uuid4", return_value=SimpleNamespace(hex=RECORD["instance_nonce"])), \
              patch.object(wc.time, "monotonic", side_effect=lambda: self.clock), \
-             patch.object(wc.time, "sleep", side_effect=advance):
+             patch.object(wc.time, "sleep", side_effect=advance), \
+             patch.object(wc, "_startup_ready", return_value=True):
             self.control._on_locked(PATHS, RECORD["listen"])
         self.assertGreaterEqual(self.clock, 250.0)
         request.assert_called_once_with(RECORD, PATHS, "status")
