@@ -1731,6 +1731,7 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
         temp_lease = None
         temp_owner = None
         reservation_owner = None
+        reservation_release_unknown = False
         source = None
         original = None
         temp = None
@@ -1876,6 +1877,7 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
                     try:
                         owner._close_once()
                     except BaseException:
+                        reservation_release_unknown = True
                         raise PreflightError("release_unknown", "Record reservation release unknown") from None
             after_read = _windows_read_raw_record(target)
             expected_protection = original.protection if original is not None else source.protection
@@ -1911,7 +1913,7 @@ def _windows_write_instance_record(state_dir, name, record, *, anchor, legacy) -
             error = exc
             if hasattr(exc, "content_may_exist"):
                 temporary_may_contain_data = bool(exc.content_may_exist)
-        release_failed = False
+        release_failed = reservation_release_unknown
         if temp_owner is not None and not temp_owner.closed:
             try:
                 temp_owner.close()

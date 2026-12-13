@@ -249,6 +249,38 @@ class WindowsRecordCommitTests(unittest.TestCase):
         self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), self.install)
         self.assertFalse(locks._windows_release_unknown)
 
+    def test_changed_target_before_replace_is_not_committed(self):
+        self.write()
+        target = self.STATE + r"\install.json"
+        def change_before_second_reservation(typ, path, count):
+            if typ == "replace-reservation" and path == target and count == 2:
+                self.fs.objects[path] = dict(self.fs.obj(888), data=b"fake-changed")
+        self.fs.on_open = change_before_second_reservation
+        with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+            self.write(dict(self.install, initialization_source="next"))
+        self.assertEqual(caught.exception.code, "record_precommit_failed")
+        self.assertEqual([item[0] for item in self.fs.commit_calls], ["new"])
+        self.assertEqual(self.fs.objects[target]["data"], b"fake-changed")
+        self.assertFalse(self.fs.reservation_handles)
+
+    def test_reservation_close_failure_is_release_unknown_not_retried(self):
+        self.write()
+        open_reservation = self.fs.open_replace_reservation
+        failed = []
+        def fail_first_reservation_close(path):
+            handle = open_reservation(path)
+            if not failed:
+                failed.append(handle)
+                self.fs.close_fail.add(handle)
+            return handle
+        with patch.object(self.fs, "open_replace_reservation", side_effect=fail_first_reservation_close):
+            with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+                self.write(dict(self.install, initialization_source="next"))
+        self.assertEqual(caught.exception.code, "release_unknown")
+        self.assertEqual(self.fs.close_calls.count(failed[0]), 1)
+        self.assertTrue(locks._windows_release_unknown)
+        self.assertEqual([item[0] for item in self.fs.commit_calls], ["new", "replace"])
+
     def test_native_sharing_error_is_not_retried_after_replace_attempt(self):
         self.assert_replace_failure(32)
 
