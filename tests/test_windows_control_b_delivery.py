@@ -130,7 +130,7 @@ class DeliveryControlTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'status_sensitive_conflict')
         self.assertEqual(control.out.getvalue(), '')
 
-    def test_common_header_matches_previous_mac_calculation(self):
+    def test_common_header_matches_current_mac_calculation(self):
         from core.cli import _format_ops
         for elapsed in (0, 125, 4000, 90000, -1):
             now, start = 1_700_000_000, 1_700_000_000 - elapsed
@@ -142,7 +142,7 @@ class DeliveryControlTests(unittest.TestCase):
                 uptime = (f'{days}-{hours:02d}:{minutes:02d}:{secs:02d}' if days else
                           f'{hours:02d}:{minutes:02d}:{secs:02d}' if hours else
                           f'{minutes:02d}:{secs:02d}')
-                expected += f"  up {uptime}  (started {_format_ops.time.strftime('%b %d %H:%M', _format_ops.time.localtime(start))})"
+                expected += f"  up {uptime}  (started {_format_ops.time.strftime('%m-%d %H:%M', _format_ops.time.localtime(start))})"
             with patch.object(_format_ops.time, 'time', return_value=now):
                 self.assertEqual(_format_ops._format_status_header(12345, 99, start), expected)
 
@@ -161,7 +161,7 @@ class DeliveryControlTests(unittest.TestCase):
         self.assertIn('started ', output)
         self.assertIn('fake detail', output)
 
-    def test_cooldown_counts_and_client_labels_preserve_mac_semantics(self):
+    def test_cooldown_and_client_labels_preserve_mac_semantics(self):
         from datetime import datetime
         from core.cli import _format_ops
         agg = {'n': 5, 'fail': 0, 'fo': 0, 'last_ts': datetime.now(),
@@ -182,14 +182,17 @@ class DeliveryControlTests(unittest.TestCase):
             control = wc.WindowsControl(ROOT, config_path=CONFIG, out=io.StringIO())
             control.config_path = str(cfg)
             with patch.object(_format_ops, 'load_active_sessions', return_value=sessions), \
-                 patch.object(_format_ops, 'load_session_names', return_value={}):
+                 patch.object(_format_ops, 'load_merged_session_names', return_value={}):
                 lines = control._display_status(RECORD, {'totals': str(root / 'totals'),
                                                          'log': str(root / 'log')},
                                                 (safe, config['admin_token']))
         output = '\n'.join(lines)
         self.assertIn('cooldown (剩余秒)', output)
         self.assertIn('1 strategies', output)
-        self.assertIn('[cc,codex]', output)
+        self.assertIn('[cc, codex, r1]', output)
+        self.assertIn('s1', output)
+        self.assertIn('429', output)
+        self.assertNotIn('fake-admin-cool', output)
         self.assertIn('port 12345', output)
         self.assertEqual(safe['strategies'][0]['client_token'], 'a')
         self.assertEqual(safe['supplies'][0]['appkey_tail4'], 'cool')

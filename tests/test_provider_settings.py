@@ -152,8 +152,10 @@ class TestVendorBridgeLib(unittest.TestCase):
         """三个候选的顺序：vendor → ~/.local/lib → go/dist。"""
         cands = settings.bridge_lib_candidates()
         self.assertEqual(len(cands), 3)
-        self.assertIn(os.path.join(".local", "lib"), cands[1])
-        self.assertIn(os.path.join("go", "dist"), cands[2])
+        # Candidates may use forward slashes on Windows; compare normalized
+        # path components instead of assuming the producer's separator.
+        self.assertIn(os.path.join(".local", "lib"), os.path.normpath(cands[1]))
+        self.assertIn(os.path.join("go", "dist"), os.path.normpath(cands[2]))
 
 
 class TestSupplyValidation(unittest.TestCase):
