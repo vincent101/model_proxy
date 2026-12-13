@@ -115,6 +115,46 @@ class NativeRecordReadRaceTests(unittest.TestCase):
         self.api.replace_existing(str(target), str(source))
         self.assertEqual(json.loads(target.read_bytes())["state"], "READY")
 
+    def test_cli_active_two_reads_can_observe_starting_then_ready(self):
+        from core import discovery
+        from core.cli.windows_control import WindowsControl
+        from core.runtime_paths import PATH_KEYS
+
+        state = self.project / ".runtime"
+        self.api.create_private_directory(str(state), user_sid=self.sid)
+        target, source = state / "active.json", state / "ready.tmp"
+        record = {
+            "schema": 3, "record": "active", "state": "STARTING",
+            "project_root": str(self.project), "pid": 4321,
+            "process_start": {"kind": "windows_filetime", "ticks_100ns": 12345},
+            "executable": str(self.project / "fake-python.exe"),
+            "entry": str(self.project / "core" / "cli" / "model_proxy.py"),
+            "config": str(self.project / "config" / "fake.json"),
+            "instance_nonce": "a" * 32,
+            "listen": {"host": "127.0.0.1", "port": 12345},
+            "runtime_paths": {key: str(state / (key + ".fake")) for key in PATH_KEYS},
+        }
+        self._create_private(target, json.dumps(record).encode())
+        self._create_private(source, json.dumps(dict(record, state="READY")).encode())
+        control = WindowsControl(str(self.project), config_path=record["config"])
+        original, observed = discovery.read_instance_record, []
+
+        def read_then_transition(state_dir, name):
+            value = original(state_dir, name)
+            observed.append(value["state"])
+            if len(observed) == 1:
+                # The first protected read has fully closed its handles.
+                # Simulate the service publishing its valid next generation.
+                self.api.replace_existing(str(target), str(source))
+            return value
+
+        with patch.object(discovery, "read_instance_record", side_effect=read_then_transition):
+            with self.assertRaises(discovery.PreflightError) as caught:
+                control._active()
+        self.assertEqual(observed, ["STARTING", "READY"])
+        self.assertEqual(caught.exception.code, "records_changed")
+        self.assertEqual(discovery.read_windows_active(state)["state"], "READY")
+
     def test_protected_product_read_blocks_replace_in_another_process(self):
         # Pause the actual read_guarded_file after it has opened and verified
         # the target. The CLI's read_windows_active uses this very read path.

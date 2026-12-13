@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core.cli import windows_control as wc
+from core.discovery import PreflightError
 from tests.test_windows_control_a_contract import ROOT, CONFIG, PATHS, RECORD
 
 
@@ -68,6 +69,17 @@ class ReadyRetryTests(unittest.TestCase):
             self.run_start([wc.WindowsControlError("request_timeout")],
                            records=[None, RECORD, changed])
         self.assertEqual(caught.exception.code, "record_changed")
+
+    def test_transient_records_changed_aborts_on_while_child_is_live(self):
+        # Current behavior: a STARTING->READY transition between the two
+        # protected reads escapes the poll loop; it must not signal the child.
+        transition = PreflightError("records_changed", "fixture transition")
+        with self.assertRaises(PreflightError) as caught:
+            self.run_start([], records=[None, transition])
+        self.assertEqual(caught.exception.code, "records_changed")
+        self.child.terminate.assert_not_called()
+        self.child.kill.assert_not_called()
+        self.assertNotIn("started and verified", self.out.getvalue())
 
     def test_child_exit_during_retry_is_not_reported_success(self):
         self.child.poll.side_effect = [None, 1]
