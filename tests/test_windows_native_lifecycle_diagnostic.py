@@ -33,9 +33,12 @@ class NativeLifecycleDiagnosticTests(unittest.TestCase):
         import windows_credential_io
 
         with tempfile.TemporaryDirectory(prefix="mp-native-life-fake-") as temp:
+            # The hosted runner may return an 8.3 temp alias. Use the same
+            # canonical spelling for CLI and service launch arguments.
+            temp_root = Path(temp).resolve()
             api = win._NativeAPI()
             sid = windows_credential_io._Native().user_sid()
-            root = Path(temp) / "private-project"
+            root = temp_root / "private-project"
             api.create_private_directory(str(root), user_sid=sid)
             api.create_private_directory(str(root / "config"), user_sid=sid)
             shutil.copytree(ROOT / "core", root / "core",
@@ -68,8 +71,8 @@ class NativeLifecycleDiagnosticTests(unittest.TestCase):
                     owned.append(proc)
                 return proc
 
-            env = {"HOME": temp, "USERPROFILE": temp, "LOCALAPPDATA": temp,
-                   "MODEL_PROXY_CONFIG": str(config)}
+            env = {"HOME": str(temp_root), "USERPROFILE": str(temp_root),
+                   "LOCALAPPDATA": str(temp_root), "MODEL_PROXY_CONFIG": str(config)}
             try:
                 with patch.dict(os.environ, env), patch.object(wc.subprocess, "Popen", side_effect=capture_owned):
                     os.environ.pop("MODEL_PROXY_PORT", None)
