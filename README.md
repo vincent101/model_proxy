@@ -189,9 +189,13 @@ model_proxy_cli.bat install
 model_proxy_cli.bat status
 ```
 
+启动失败时，CLI 会尽可能显示固定错误码、失败阶段（`stage`）和子进程错误
+（`child reported`）；配置错误还可能提示字段或 JSON 行列。诊断信息不包含配置值或凭据；
+若只显示通用错误码，不应据此猜测唯一原因。分享错误或日志前仍需脱敏。
+
 Windows 启动时会核验路径与 ACL，首次启动或磁盘较慢时可能需要几分钟。
-若 `on` 报 `startup_unconfirmed`，子进程仍可能继续启动；不要立即反复执行 `on`
-或强制结束进程，先稍等并用 `status` 确认。
+Mac 或 Windows 的 `on` / `restart` 若报 `startup_unconfirmed`，子进程仍可能继续启动；
+不要立即重复启动或强制结束进程，先稍等并用 `status` 确认。
 
 `install` 是接线，不安装客户端程序。选择 Claude、对应 client token，审阅脱敏预览并确认；无候选时见[筛选与手配](#接入其他客户端或手动配置)。完全退出并重启 Claude Code，发送一条最小消息并等待完整回答，然后查同一请求：
 
