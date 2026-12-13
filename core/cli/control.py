@@ -31,11 +31,14 @@ from core.discovery import (IDENTITY_LEGACY_SAME_BOOT, IDENTITY_SAME, _record_sc
 from core.listen_config import resolve_listen, ListenConfigError
 from core.platform_lock import LockError
 from core.runtime_paths import PATH_KEYS, read_runtime_paths, RuntimePathsError
+from core.startup_diagnostics import (STARTUP_CODES, capture_stderr, parse_stderr,
+                                      safe_detail, safe_listen_detail)
 
 
 class ControlError(RuntimeError):
-    def __init__(self, code: str, detail: str = ''):
+    def __init__(self, code: str, detail: str = '', *, diagnostic=None, diagnostic_detail=None, stage=None):
         self.code, self.detail = code, detail
+        self.diagnostic, self.diagnostic_detail, self.stage = diagnostic, diagnostic_detail, stage
         super().__init__(code)
 
 
@@ -385,6 +388,18 @@ class MacControl:
             detail = exc.detail if (isinstance(exc.detail, str) and (exc.detail in details
                 or re.fullmatch(r'loaded=(yes|no|unknown), cooldown_cleared=(yes|no|unknown)'
                                 r'(, error=[a-z_]{1,40})?', exc.detail))) else ''
+            diagnostic = getattr(exc, 'diagnostic', None)
+            if code == 'startup_failed' and type(diagnostic) is str and diagnostic in STARTUP_CODES:
+                detail += f'; child reported {diagnostic}'
+                extra = safe_detail(getattr(exc, 'diagnostic_detail', None))
+                if extra:
+                    detail += f'; {extra}'
+            if code in ('startup_failed', 'startup_unconfirmed'):
+                stage = getattr(exc, 'stage', None)
+                if stage in ('child_start', 'waiting_for_ready'):
+                    detail += f'; stage={stage}'
+            if code == 'startup_unconfirmed':
+                detail += '; check status before retrying'
             print(f'Error: {command}: {code}' + (f'; {detail}' if detail else '') + '.', file=self.err)
         except platform_process.ProcessEvidenceError as exc:
             codes = {'invalid_process_identity', 'process_identity_unavailable', 'process_identity_changed',
@@ -427,6 +442,19 @@ class MacControl:
                     detail)
                 if m:
                     field = f'; {m.group(1)}'
+            if isinstance(exc, ListenConfigError):
+                field = '; stage=listen_config'
+                extra = safe_listen_detail(exc)
+                if extra:
+                    field += f'; {extra}'
+            elif isinstance(exc, RuntimePathsError):
+                field = '; stage=runtime_config'
+                extra = safe_detail(getattr(exc, 'detail', None))
+                if extra:
+                    field += f'; {extra}'
+            elif (isinstance(detail, str) and detail.startswith(('config JSON syntax:', 'runtime paths JSON syntax:'))
+                  and safe_detail(detail)):
+                field = f'; {detail}'
             print(f'Error: {command}: identity or configuration unavailable{suffix}{field}; outcome may be unknown.', file=self.err)
         except LockError as exc:
             codes = {'preflight_changed', 'preflight_failed', 'identity_changed',
@@ -642,12 +670,14 @@ class MacControl:
             env = os.environ.copy()
             env['MODEL_PROXY_START_NONCE'] = nonce
             env['MODEL_PROXY_CONFIG'] = self._config_source
+            env['MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE'] = '1'
             try:
                 child = subprocess.Popen([sys.executable, str(entry)], cwd=os.getcwd(), env=env,
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+                                         stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
             except OSError:
                 raise ControlError('spawn_failed') from None
+            capture = capture_stderr(getattr(child, 'stderr', None))
             watch_start = getattr(lease, 'watch_start', None)
             if callable(watch_start):
                 watch_start(child.pid, nonce)
@@ -657,7 +687,7 @@ class MacControl:
                 if time.monotonic() >= deadline:
                     if final_observation:
                         raise ControlError('startup_unconfirmed',
-                                           'child may still be running; no signal sent')
+                                           'child may still be running; no signal sent', stage='waiting_for_ready')
                     # A slow read can return the previous generation after the
                     # child became READY. One final fresh observation only.
                     final_observation = True
@@ -678,7 +708,9 @@ class MacControl:
                         print('Warning: startup child exited; safe state rechecked, retrying once.',
                               file=self.err)
                         break
-                    raise ControlError('startup_failed', 'child exited')
+                    diagnostic, diagnostic_detail = parse_stderr(capture)
+                    raise ControlError('startup_failed', 'child exited', diagnostic=diagnostic,
+                                       diagnostic_detail=diagnostic_detail, stage='child_start')
                 try:
                     active, good = lease.records()
                     if isinstance(active, dict) and active.get('pid') == child.pid and active.get('state') == 'READY':
@@ -701,7 +733,7 @@ class MacControl:
                         raise
                 if final_observation:
                     raise ControlError('startup_unconfirmed',
-                                       'child may still be running; no signal sent')
+                                       'child may still be running; no signal sent', stage='waiting_for_ready')
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
     def _stop(self, lease, *, allow_stale=False, require_identity_evidence=True):

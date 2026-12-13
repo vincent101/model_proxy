@@ -38,6 +38,10 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 class ListenConfigError(Exception):
     """listen/allow_hosts 配置非法。fail-fast：调用方（server 启动 / CLI）应终止。"""
 
+    def __init__(self, message: str, *, field: str | None = None):
+        super().__init__(message)
+        self.field = field
+
 
 def _parse_port_literal(s: str) -> int:
     """端口字面量校验：纯数字且 1-65535，否则 ValueError。"""
@@ -121,11 +125,11 @@ def _env_port_int(env_port: str | None) -> int | None:
         return None
     if not (env_port.isascii() and env_port.isdigit()):
         raise ListenConfigError(
-            f"MODEL_PROXY_PORT 非法: {env_port!r}（须为 1-65535 的数字）")
+            f"MODEL_PROXY_PORT 非法: {env_port!r}（须为 1-65535 的数字）", field="MODEL_PROXY_PORT")
     port = int(env_port)
     if not (1 <= port <= 65535):
         raise ListenConfigError(
-            f"MODEL_PROXY_PORT 越界: {env_port!r}（须为 1-65535）")
+            f"MODEL_PROXY_PORT 越界: {env_port!r}（须为 1-65535）", field="MODEL_PROXY_PORT")
     return port
 
 
@@ -140,7 +144,7 @@ def _load_config(config_path: str | os.PathLike) -> dict:
     except json.JSONDecodeError as e:
         raise ListenConfigError(f"config JSON 解析失败: {e}") from e
     if not isinstance(config, dict):
-        raise ListenConfigError("config 根节点必须是 JSON object")
+        raise ListenConfigError("config 根节点必须是 JSON object", field="config")
     return config
 
 
@@ -158,13 +162,13 @@ def _validate_allow_hosts(allow_hosts: list[str], listen_port: int) -> None:
             _, entry_port = parse_host_authority(entry)
         except ValueError as e:
             raise ListenConfigError(
-                f"allow_hosts 条目结构非法: {entry!r}（{e}）") from e
+                f"allow_hosts 条目结构非法: {entry!r}（{e}）", field="allow_hosts") from e
         if entry_port is not None and entry_port != listen_port:
             raise ListenConfigError(
                 f"allow_hosts 条目端口与监听端口不符: {entry!r}"
                 f"（条目端口 {entry_port} ≠ 监听端口 {listen_port}；"
                 "请求 Host 端口恒等于监听端口，端口不符的条目永不匹配，必为配错；"
-                "不带端口的条目合法）")
+                "不带端口的条目合法）", field="allow_hosts")
 
 
 def resolve_listen(config_path: str | os.PathLike,
@@ -188,14 +192,14 @@ def resolve_listen(config_path: str | os.PathLike,
         if not isinstance(host_raw, str) or not host_raw.strip():
             raise ListenConfigError(
                 "listen.host 缺失或为空（写了 listen 段则 host/port 必须写全，"
-                "不部分猜默认）")
+                "不部分猜默认）", field="listen.host")
         if not _valid_port_value(port_raw):
             raise ListenConfigError(
-                f"listen.port 缺失或非法: {port_raw!r}（须为 1-65535）")
+                f"listen.port 缺失或非法: {port_raw!r}（须为 1-65535）", field="listen.port")
         host = host_raw.strip()
         port = int(port_raw)
     else:
-        raise ListenConfigError("listen 段必须是 JSON object")
+        raise ListenConfigError("listen 段必须是 JSON object", field="listen")
 
     allow_raw = config.get("allow_hosts")
     if allow_raw is None:
@@ -206,7 +210,7 @@ def resolve_listen(config_path: str | os.PathLike,
     else:
         raise ListenConfigError(
             "allow_hosts 必须为非空字符串数组（类型不符或含空串均启动失败，"
-            "不静默忽略）")
+            "不静默忽略）", field="allow_hosts")
 
     _validate_allow_hosts(allow_hosts, port)
 
@@ -215,7 +219,7 @@ def resolve_listen(config_path: str | os.PathLike,
         raise ListenConfigError(
             f"listen.host={host!r} 为非 loopback 而 allow_hosts 为空——"
             "开放监听必须声明放行的 Host 白名单（DNS rebinding 防护用，"
-            "非访问控制）")
+            "非访问控制）", field="allow_hosts")
 
     return {
         "host": host,

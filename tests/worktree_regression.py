@@ -453,7 +453,8 @@ def verify_status(output, pid, port, project):
                                      r'(?:not running|stopped|offline|unknown|failed)\b', line)
                             for line in lines[1:])
         config_present = any(line.startswith('config ') for line in lines[1:])
-        health_present = any(line.startswith('health:') for line in lines[1:])
+        health_present = any(line.startswith(('health:', 'supply health (30min):'))
+                             for line in lines[1:])
         error_present = any(re.match(r'(?i)^\s*(?:error|fatal)\s*:', line) for line in lines[1:])
         if (not header or contradictory or not config_present or not health_present or error_present
                 or int(header.group(1)) != port or int(header.group(2)) != pid):
@@ -603,7 +604,7 @@ def verify_stream_events(events, api, expected):
         raise RuntimeError('SSE text mismatch')
 
 
-def request_case(port, case, stream):
+def request_case(port, case, stream, *, fixture=False):
     if case == 'a2a':
         api, path, token, expected = 'anthropic', '/v1/messages', CLIENT, 'fixture reply'
         body = {'model': 'claude-sonnet', 'max_tokens': 16,
@@ -618,6 +619,8 @@ def request_case(port, case, stream):
                 'input': R2A_INPUT, 'stream': stream}
     else:
         raise ValueError('unknown regression case')
+    if not fixture:
+        token = 'fake-admin-for-test-only-' + token
     before = len(Mock.calls)
     Mock.gate.clear(); Mock.timed_out = False
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=12)
@@ -748,14 +751,14 @@ def run(fixture, proxy_port, mock_port):
                 write_local_json(config_path, config)
                 command('reload')
             require_managed_listener(command, service_pid, proxy_port)
-            request_case(proxy_port, 'a2a', streaming)
+            request_case(proxy_port, 'a2a', streaming, fixture=fixture)
             print('PASS anthropic local ' + ('incremental SSE response' if streaming else 'JSON response'), flush=True)
         if [call.get('model') for call in Mock.calls] != ['fixture-model', 'fixture-model-reloaded']:
             raise RuntimeError('passthrough mock did not observe the reloaded model')
         for case in ('a2r', 'r2a'):
             for streaming in (False, True):
                 require_managed_listener(command, service_pid, proxy_port)
-                request_case(proxy_port, case, streaming)
+                request_case(proxy_port, case, streaming, fixture=fixture)
                 print('PASS %s %s: mock request, text and terminal' %
                       (case, 'incremental SSE' if streaming else 'JSON'), flush=True)
         stop_managed(command, service_pid, proxy_port)

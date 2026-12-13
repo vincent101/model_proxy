@@ -60,7 +60,7 @@ from core.cli.control import (ControlError, MacControl, StartupPending, _check_m
                               INSTALL_CHANGED, INSTALL_IDENTITY_UNVERIFIED, INSTALL_INITIALIZED,
                               INSTALL_UNINITIALIZED_OR_RECORD_LOST)
 from core import platform_process
-from core.listen_config import resolve_listen
+from core.listen_config import resolve_listen, ListenConfigError
 from core.platform_lock import LockError, acquire_lock, verify_local_access
 from core.runtime_paths import PATH_KEYS, parse_runtime_paths
 from core.secure_files import (
@@ -206,7 +206,9 @@ def _validate_restart_business_config(snapshot):
         if isinstance(exc, ConfigFieldError):
             raise PreflightError("config_unverified", "Business configuration invalid",
                                  detail=f"invalid field: {exc.path}") from None
-        raise PreflightError("config_unverified", "Business configuration invalid") from None
+        from core.startup_diagnostics import json_error_detail
+        detail = json_error_detail(exc)
+        raise PreflightError("config_unverified", "Business configuration invalid", detail=detail) from None
 
 
 def _check_restart_targets(root, config_path, snapshot):
@@ -500,7 +502,12 @@ class InstallationObservation:
             if paths != self._paths:
                 raise PreflightError("runtime_changed", "Runtime paths changed")
             env_port = os.environ.get("MODEL_PROXY_PORT")
-            listen = resolve_listen(self._config_path, env_port)
+            try:
+                listen = resolve_listen(self._config_path, env_port)
+            except ListenConfigError as exc:
+                from core.startup_diagnostics import safe_listen_detail
+                raise PreflightError("config_unverified", "Launch configuration unavailable",
+                                     detail=safe_listen_detail(exc)) from None
             _check_mac_new_listener(listen)
             # resolve_listen opens the config separately: reject observable
             # replacement or edits around that read.
@@ -514,8 +521,10 @@ class InstallationObservation:
             return config, path_config, env_port, listen, ledger, snapshot
         except PreflightError:
             raise
-        except (OSError, UnicodeError, ValueError, TypeError, KeyError):
-            raise PreflightError("config_unverified", "Launch configuration unavailable") from None
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
+            from core.startup_diagnostics import json_error_detail
+            raise PreflightError("config_unverified", "Launch configuration unavailable",
+                                 detail=json_error_detail(exc, scope='runtime paths')) from None
 
     def initialize_interactively(self, stdin, stdout) -> bool:
         """Perform the CLI's explicit TTY initialization under all three locks.
@@ -1200,8 +1209,10 @@ class PartialMacInstallationAuthority:
             parsed = parse_runtime_paths(raw, project_root=project,
                                          local_appdata=os.environ.get("LOCALAPPDATA"))
             paths = {key: str(parsed[key]) for key in PATH_KEYS}
-        except (UnicodeError, ValueError, TypeError, KeyError):
-            raise PreflightError("config_unverified", "Runtime configuration unavailable") from None
+        except (UnicodeError, ValueError, TypeError, KeyError) as exc:
+            from core.startup_diagnostics import json_error_detail
+            detail = json_error_detail(exc, scope='runtime paths')
+            raise PreflightError("config_unverified", "Runtime configuration unavailable", detail=detail) from None
         with locked_observation(project, paths, config_path) as observation:
             if _capture(runtime, private=False) != captured:
                 raise PreflightError("config_changed", "Runtime configuration changed")
@@ -1262,7 +1273,12 @@ class MacAuthorityLease(_InitializationLease):
             paths = {key: str(parsed[key]) for key in PATH_KEYS}
             if paths != obs._paths:
                 raise PreflightError("runtime_changed", "Runtime configuration changed")
-            listen = resolve_listen(obs._config_path, env_port)
+            try:
+                listen = resolve_listen(obs._config_path, env_port)
+            except ListenConfigError as exc:
+                from core.startup_diagnostics import safe_listen_detail
+                raise PreflightError("config_unverified", "Configuration unavailable",
+                                     detail=safe_listen_detail(exc)) from None
             snapshot = inspect_runtime_identities(obs._root, paths)
             _check_input_conflicts(snapshot, (obs._config_path, runtime_path))
             _check_restart_targets(obs._root, obs._config_path, snapshot)
@@ -1273,8 +1289,10 @@ class MacAuthorityLease(_InitializationLease):
             return config, runtime, listen, snapshot
         except PreflightError:
             raise
-        except (OSError, ValueError, TypeError, UnicodeError, KeyError):
-            raise PreflightError("config_unverified", "Configuration unavailable") from None
+        except (OSError, ValueError, TypeError, UnicodeError, KeyError) as exc:
+            from core.startup_diagnostics import json_error_detail
+            raise PreflightError("config_unverified", "Configuration unavailable",
+                                 detail=json_error_detail(exc, scope='runtime paths')) from None
 
     def _launch(self, pid, start, executable, nonce):
         obs = self._observation

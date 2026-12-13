@@ -854,6 +854,10 @@ class ConfigFieldError(ValueError):
         self.path = path
 
 
+class StartupConfigValidationError(ValueError):
+    """A startup supply/config validator rejected the current snapshot."""
+
+
 class ConfigStore:
     """从 model_proxy_config.json 加载并热重载配置。
 
@@ -1023,7 +1027,13 @@ class ConfigStore:
             self._probe_marker = snapshot.marker
             self._mtime = snapshot.marker.mtime_ns / 1_000_000_000
             # Startup remains fail-fast for invalid supply extension fields.
-            self._validate_config()
+            try:
+                self._validate_config()
+            except ConfigFieldError:
+                raise
+            except ValueError:
+                # Keep validator values and supply names out of diagnostics.
+                raise StartupConfigValidationError("Configuration validation failed") from None
 
     def _reload_locked(self) -> ConfigReloadOutcome:
         """Commit the read descriptor's snapshot and marker under one lock."""
@@ -4866,6 +4876,29 @@ def main():
             elif isinstance(exc, WindowsStartupRecoveryError):
                 detail = _windows_startup_recovery_detail(exc)
         print(f"model_proxy: startup failed ({code}){detail}", file=sys.stderr)
+        # Only independently typed, fixed diagnostic metadata may cross the
+        # controller pipe; raw exception strings may contain credentials.
+        from core.startup_diagnostics import safe_detail, safe_listen_detail, os_error_detail
+        diagnostic_detail = (safe_listen_detail(exc) if isinstance(exc, ListenConfigError)
+                             else safe_detail(getattr(exc, "detail", None)) if isinstance(exc, RuntimePathsError)
+                             else os_error_detail(exc) if isinstance(exc, OSError) else None)
+        if diagnostic_detail:
+            print(f"model_proxy: startup detail ({diagnostic_detail})", file=sys.stderr)
+        raise SystemExit(1) from None
+    except ConfigFieldError as exc:
+        from core.startup_diagnostics import safe_detail
+        detail = safe_detail(f"invalid field: {exc.path}")
+        print("model_proxy: startup failed (config_validation_error)", file=sys.stderr)
+        if detail:
+            print(f"model_proxy: startup detail ({detail})", file=sys.stderr)
+        raise SystemExit(1) from None
+    except ConfigSnapshotError as exc:
+        from core.startup_diagnostics import STARTUP_CODES
+        code = exc.code if type(exc.code) is str and exc.code in STARTUP_CODES else "config_read_error"
+        print(f"model_proxy: startup failed ({code})", file=sys.stderr)
+        raise SystemExit(1) from None
+    except StartupConfigValidationError:
+        print("model_proxy: startup failed (config_validation_error)", file=sys.stderr)
         raise SystemExit(1) from None
     except Exception:
         print("model_proxy: startup failed (unexpected_error)", file=sys.stderr)
@@ -6038,6 +6071,15 @@ def _run_bound_server(server, config_path, listen_cfg, config_store, state_dir, 
              len(listen_cfg["allow_hosts"]))
     if windows_light:
         _close_windows_startup_diagnostic_pipe()
+    elif sys.platform == "darwin" and os.environ.pop("MODEL_PROXY_STARTUP_DIAGNOSTIC_PIPE", None) == "1":
+        # A diagnostic pipe must not remain open for the service lifetime.
+        # Failure here must not change the existing Mac startup decision.
+        try:
+            sys.stderr.flush()
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), sys.stderr.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
     try:
         ready["serving_started"] = True
         server.serve_forever()

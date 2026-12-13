@@ -608,6 +608,8 @@ class LifecycleChecks(unittest.TestCase):
         header = 'service running on port %d  pid %d' % (self.port, self.pid)
         body = '\nconfig 1 supplies / 1 routes / 1 strategies\nhealth: fixture\n'
         verify_status(header + '  up 00:03' + body, self.pid, self.port, self.project)
+        current_body = '\nconfig 1 supplies / 1 routes / 1 strategies\nsupply health (30min): 0\n'
+        verify_status(header + '  up 00:03' + current_body, self.pid, self.port, self.project)
         for text in ('service stopped', header.replace(str(self.pid), str(self.pid + 1)) + body,
                      header.replace(str(self.port), str(self.port + 1)) + body,
                      'not ' + header + body, header + body + 'service stopped',
@@ -819,7 +821,7 @@ class AliveWorkerCleanupTests(unittest.TestCase):
                 return {'children': [] if stopped else [pid]}
             return {'children': [pid], 'output': 'synthetic status'}
 
-        def request(_port, case, streaming):
+        def request(_port, case, streaming, *, fixture=False):
             if body_failure:
                 raise RuntimeError('original test failure')
             if case == 'a2a':

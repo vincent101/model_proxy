@@ -943,10 +943,24 @@ class IsolatedMacControlTests(unittest.TestCase):
                 mock.patch('core.platform_process.signal_verified') as signal:
             self.assertEqual(self.control.on(), 1)
             self.assertIn('startup_unconfirmed', self.err.getvalue())
+            self.assertIn('stage=waiting_for_ready', self.err.getvalue())
             self.assertEqual(spawn.call_count, 1)
             retry.assert_not_called()
             signal.assert_not_called()
         self.assertEqual(self.auth.token_reads, 0)
+
+    def test_exited_child_reports_fixed_startup_diagnostic_without_secrets(self):
+        program = ("import sys; "
+                   "sys.stderr.write('model_proxy: startup failed (record_postcheck_failed): "
+                   "FAKE_SECRET\\nmodel_proxy: startup detail (invalid field: listen.port)\\n')")
+        (self.root / 'core/cli/model_proxy.py').write_text(program)
+        self.assertEqual(self.control.on(), 1)
+        self.assertIn('startup_failed', self.err.getvalue())
+        self.assertIn('child reported record_postcheck_failed', self.err.getvalue())
+        self.assertIn('invalid field: listen.port', self.err.getvalue())
+        self.assertNotIn('FAKE_SECRET', self.err.getvalue())
+        self.assertEqual(len(self.children), 1)
+        self.assertIsNotNone(self.children[0].poll())
 
     def test_candidate_schema_two_remains_gated_by_authority(self):
         self.start()

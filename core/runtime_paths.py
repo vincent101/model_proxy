@@ -44,9 +44,10 @@ _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
 class RuntimePathsError(ValueError):
     """A runtime path file/value is unavailable or cannot be interpreted safely."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, detail: str | None = None):
         super().__init__(message)
         self.code = code
+        self.detail = detail
 
 
 class ResolvedRuntimePaths(dict):
@@ -163,6 +164,10 @@ def read_runtime_paths(
     try:
         with Path(paths_file).open("r", encoding="utf-8") as stream:
             raw = json.load(stream)
+    except json.JSONDecodeError as exc:
+        from core.startup_diagnostics import json_error_detail
+        raise RuntimePathsError("unreadable_file", "Runtime paths file is unavailable or invalid",
+                                detail=json_error_detail(exc, scope='runtime paths')) from None
     except (OSError, UnicodeError, ValueError, RecursionError):
         raise RuntimePathsError("unreadable_file", "Runtime paths file is unavailable or invalid") from None
     return parse_runtime_paths(raw, project_root=project_root, platform=platform,

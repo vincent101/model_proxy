@@ -18,7 +18,6 @@ import socket
 import stat
 import subprocess
 import sys
-import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -27,13 +26,19 @@ from typing import Any
 
 from core import windows_process
 from core.runtime_paths import PATH_KEYS
+from core.startup_diagnostics import (STARTUP_CODES as _STARTUP_DIAGNOSTICS,
+    capture_stderr as _capture_startup_stderr, parse_stderr as _parse_startup_stderr,
+    safe_detail, safe_listen_detail)
 
 
 class WindowsControlError(RuntimeError):
-    def __init__(self, code: str, *, diagnostic: str | None = None):
+    def __init__(self, code: str, *, diagnostic: str | None = None,
+                 diagnostic_detail: str | None = None, stage: str | None = None):
         super().__init__(code)
         self.code = code
         self.diagnostic = diagnostic
+        self.diagnostic_detail = diagnostic_detail
+        self.stage = stage
 
 
 def _verified_lock_boundary(path, lease):
@@ -91,62 +96,9 @@ def _windows_evidence_scope(monitor):
         raise WindowsControlError("lock_release_unknown")
 
 
-# Only fixed, non-sensitive codes emitted by the service are forwarded. Child
-# stderr is untrusted: never forward its raw text, paths, credentials or detail.
-_STARTUP_DIAGNOSTICS = frozenset({
-    "config_path_unknown", "config_path_conflict", "config_state_conflict", "config_unverified",
-    "runtime_drift", "runtime_paths_changed", "startup_config_changed", "preflight_changed",
-    "previous_process_alive", "previous_process_unknown", "listen_changed",
-    "ledger_changed", "ledger_unverified", "records_changed", "records_inconsistent",
-    "locks_unverified", "lock_conflict", "lock_release_unknown", "release_unknown",
-    "protection_unavailable", "protection_changed", "filesystem_unverified",
-    "windows_launch_unverified", "windows_listener_exclusivity_unavailable",
-    "windows_security_unverified", "windows_state_directory_unverified",
-    "windows_private_creation_unavailable", "windows_log_create_unverified",
-    "windows_creation_unknown", "windows_creation_release_unknown", "target_create_unknown",
-    "startup_diagnostics_unavailable", "record_cleanup_failed", "unexpected_error",
-    "ListenConfigError", "RuntimePathsError", "OSError",
-})
-
-
-def _capture_startup_stderr(stream):
-    """Drain an anonymous child pipe; retain at most 8 KiB, never raw-print it."""
-    if stream is None or not callable(getattr(stream, "read", None)):
-        return None
-    data, guard, done = bytearray(), threading.Lock(), threading.Event()
-    def drain():
-        try:
-            read = getattr(stream, "read1", None) or stream.read
-            while True:
-                chunk = read(4096)
-                if not isinstance(chunk, bytes) or not chunk:
-                    break
-                with guard:
-                    data.extend(chunk[:max(0, 8192 - len(data))])
-        except Exception:
-            pass
-        finally:
-            try:
-                stream.close()
-            except Exception:
-                pass
-            done.set()
-    threading.Thread(target=drain, daemon=True, name="model-proxy-startup-stderr").start()
-    return data, guard, done
-
-
 def _startup_diagnostic(capture):
-    if capture is None:
-        return None
-    data, guard, done = capture
-    done.wait(0.5)  # a descendant may still hold the pipe; never wait indefinitely
-    with guard:
-        text = bytes(data).decode("utf-8", "replace")
-    for match in re.finditer(r"(?m)^model_proxy: startup failed \(([A-Za-z0-9_]+)\)(?:$|:|\r)", text):
-        code = match.group(1)
-        if code in _STARTUP_DIAGNOSTICS:
-            return code
-    return None
+    """Compatibility helper: return only the fixed error category."""
+    return _parse_startup_stderr(capture)[0]
 
 
 _RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"} | {
@@ -942,11 +894,14 @@ class WindowsControl:
         ready_record = None
         while True:
             if child.poll() is not None:
-                raise WindowsControlError("startup_failed", diagnostic=_startup_diagnostic(capture))
+                diagnostic, diagnostic_detail = _parse_startup_stderr(capture)
+                raise WindowsControlError("startup_failed", diagnostic=diagnostic,
+                                          diagnostic_detail=diagnostic_detail, stage="child_start")
             if time.monotonic() >= (serve_deadline if serve_deadline is not None else deadline):
                 # The detached child may still become ready; do not signal an
                 # unverified process or claim that the attempt had no effect.
-                raise WindowsControlError("startup_unconfirmed")
+                raise WindowsControlError("startup_unconfirmed", stage=(
+                    "waiting_for_response" if serve_deadline is not None else "waiting_for_ready"))
             # This is only a cheap polling hint, never a readiness proof.
             candidate = self._active() if self._locator_hint() else None
             if candidate is not None and candidate["pid"] == child.pid and candidate["instance_nonce"] == nonce:
@@ -966,7 +921,7 @@ class WindowsControl:
                             raise
                         remaining = serve_deadline - time.monotonic()
                         if remaining <= 0:
-                            raise WindowsControlError("startup_unconfirmed") from None
+                            raise WindowsControlError("startup_unconfirmed", stage="waiting_for_response") from None
                         time.sleep(min(0.5, remaining))
                         continue
                     print("model_proxy started and verified.", file=self.out)
@@ -1211,6 +1166,24 @@ class WindowsControl:
             diagnostic = getattr(exc, "diagnostic", None)
             detail = (f"; child reported {diagnostic}" if type(diagnostic) is str
                       and diagnostic in _STARTUP_DIAGNOSTICS else "")
+            extra = safe_detail(getattr(exc, "diagnostic_detail", None))
+            from core.listen_config import ListenConfigError
+            from core.runtime_paths import RuntimePathsError
+            if isinstance(exc, ListenConfigError):
+                detail += "; listen configuration invalid"
+                extra = safe_listen_detail(exc)
+            elif isinstance(exc, RuntimePathsError):
+                detail += "; runtime configuration unavailable"
+                extra = safe_detail(getattr(exc, "detail", None))
+            if extra:
+                detail += f"; {extra}"
+            stage = getattr(exc, "stage", None)
+            if stage in ("child_start", "waiting_for_ready", "waiting_for_response"):
+                detail += f"; stage={stage}"
+            elif isinstance(exc, ListenConfigError):
+                detail += "; stage=listen_config"
+            elif isinstance(exc, RuntimePathsError):
+                detail += "; stage=runtime_config"
             if code == "startup_unconfirmed":
                 detail += "; child may still be running; check status before retrying"
             print(f"Error: {command}: {code}{detail}; state may be unknown.", file=self.err)

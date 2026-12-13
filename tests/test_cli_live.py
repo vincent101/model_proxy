@@ -429,6 +429,26 @@ if Path(sys.argv[0]).name == "model_proxy.py":
         self.assertTrue((self.root / "config-parent").is_symlink())
         self.assertTrue((self.root / "pivot").is_symlink())
 
+    def test_malformed_business_config_reports_line_without_token_or_child(self):
+        self.config.write_text('{"admin_token":"fake-live-admin-token",\n "listen": }')
+        with self._managed_environment():
+            result, out, err = self._run('on')
+        self.assertEqual(result, 1)
+        self.assertIn('config JSON syntax: line 2, column 12', err)
+        self.assertNotIn('fake-live-admin-token', out + err)
+        self.assertFalse(self.children)
+
+    def test_invalid_listen_field_reports_field_without_value_or_child(self):
+        self.config.write_text(json.dumps({'admin_token': 'fake-live-admin-token',
+            'listen': {'host': '127.0.0.1', 'port': 'fake-secret-port'}}))
+        with self._managed_environment():
+            result, out, err = self._run('on')
+        self.assertEqual(result, 1)
+        self.assertIn('listen.port', err)
+        self.assertNotIn('fake-secret-port', out + err)
+        self.assertNotIn('fake-live-admin-token', out + err)
+        self.assertFalse(self.children)
+
     def test_unknown_config_protection_fails_before_spawn_or_credentials(self):
         from core.mac_config_path import MacConfigError
         with self._managed_environment(), \
