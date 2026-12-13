@@ -196,6 +196,8 @@ model_proxy_cli.bat status
 Windows 启动时会核验路径与 ACL，首次启动或磁盘较慢时可能需要几分钟。
 Mac 或 Windows 的 `on` / `restart` 若报 `startup_unconfirmed`，子进程仍可能继续启动；
 不要立即重复启动或强制结束进程，先稍等并用 `status` 确认。
+Windows 若报告 `record_busy` 或 `record_commit_unknown`，先用 `status` 核对运行状态，
+不要直接删除运行文件或结束身份不明的进程；`record_commit_unknown` 表示提交结果无法确认。
 
 `install` 是接线，不安装客户端程序。选择 Claude、对应 client token，审阅脱敏预览并确认；无候选时见[筛选与手配](#接入其他客户端或手动配置)。完全退出并重启 Claude Code，发送一条最小消息并等待完整回答，然后查同一请求：
 

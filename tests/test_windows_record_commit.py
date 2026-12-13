@@ -249,6 +249,17 @@ class WindowsRecordCommitTests(unittest.TestCase):
         self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), self.install)
         self.assertFalse(locks._windows_release_unknown)
 
+    def test_nonsharing_reservation_failure_is_not_retried(self):
+        self.write()
+        with patch.object(self.fs, "open_replace_reservation", side_effect=win._error(5, operation="reserve")) as opened, \
+             patch("time.sleep") as slept:
+            with self.assertRaises(discovery.WindowsRecordCommitError) as caught:
+                self.write(dict(self.install, initialization_source="next"))
+        self.assertEqual(caught.exception.code, "record_precommit_failed")
+        opened.assert_called_once()
+        slept.assert_not_called()
+        self.assertEqual([item[0] for item in self.fs.commit_calls], ["new"])
+
     def test_changed_target_before_replace_is_not_committed(self):
         self.write()
         target = self.STATE + r"\install.json"
