@@ -38,7 +38,32 @@ class WindowsWmiDiagnostic(unittest.TestCase):
                 direct = "invalid_rc_" + str(result.returncode)
         except subprocess.TimeoutExpired:
             direct = "timeout"
-        states.append(("direct", direct, round(time.monotonic()-start, 2)))
+        states.append(("minimal_env", direct, round(time.monotonic()-start, 2)))
+        start = time.monotonic()
+        try:
+            full = subprocess.run(args, input=(str(os.getpid()) + "\n").encode(),
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=20, creationflags=flags)
+            try:
+                parsed = cmd.parse_observation(full.stdout, os.getpid())
+                inherited = "ok" if full.returncode == 0 and parsed else "invalid"
+            except cmd.CommandLineObservationError:
+                inherited = "invalid_rc_" + str(full.returncode)
+        except subprocess.TimeoutExpired:
+            inherited = "timeout"
+        states.append(("inherited_env", inherited, round(time.monotonic()-start, 2)))
+        start = time.monotonic()
+        try:
+            query = ("$x=Get-CimInstance -Namespace 'root/cimv2' -ClassName Win32_Process "
+                     "-Filter 'ProcessId = " + str(os.getpid()) + "' -OperationTimeoutSec 2; "
+                     "if ($null -ne $x) { 'OK' } else { exit 2 }")
+            simple = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", query],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=20, creationflags=flags)
+            simple_result = "ok" if simple.returncode == 0 and simple.stdout.strip() == b"OK" else "invalid"
+        except subprocess.TimeoutExpired:
+            simple_result = "timeout"
+        states.append(("simple_cim", simple_result, round(time.monotonic()-start, 2)))
         start = time.monotonic()
         try:
             value = cmd.PowerShellWmiReader(timeout=5).read_command_line(os.getpid())
