@@ -917,8 +917,10 @@ class MacControl:
             # local LAN address is bound; the connected peer is checked below.
             host_header = f'[::1]:{port}' if family == socket.AF_INET6 else f'127.0.0.1:{port}'
             method = 'GET' if command == 'status' else 'POST'
+            status_detail = 'X-Proxy-Status-Detail: summary\r\n' if status else ''
             request = (f'{method} /model_proxy/{command} HTTP/1.1\r\nHost: {host_header}\r\n'
-                       f'X-Proxy-Admin-Token: {token}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').encode('ascii')
+                       f'X-Proxy-Admin-Token: {token}\r\n{status_detail}'
+                       'Connection: close\r\nContent-Length: 0\r\n\r\n').encode('ascii')
             self._recheck(lease, instance, require_identity_evidence=not status)
             platform_process.verify_connected_peer(sock, instance.pid, instance.start, instance.executable, timeout=0)
             # exec of the same Python image can retain PID/start/image and a

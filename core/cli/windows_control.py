@@ -33,12 +33,14 @@ from core.startup_diagnostics import (STARTUP_CODES as _STARTUP_DIAGNOSTICS,
 
 class WindowsControlError(RuntimeError):
     def __init__(self, code: str, *, diagnostic: str | None = None,
-                 diagnostic_detail: str | None = None, stage: str | None = None):
+                 diagnostic_detail: str | None = None, stage: str | None = None,
+                 request_stage: str | None = None):
         super().__init__(code)
         self.code = code
         self.diagnostic = diagnostic
         self.diagnostic_detail = diagnostic_detail
         self.stage = stage
+        self.request_stage = request_stage
 
 
 def _verified_lock_boundary(path, lease):
@@ -773,7 +775,7 @@ class WindowsControl:
             try:
                 sock.connect((host, port))
             except (TimeoutError, socket.timeout):
-                raise WindowsControlError("request_timeout") from None
+                raise WindowsControlError("request_timeout", request_stage="connect") from None
             except OSError:
                 raise WindowsControlError("request_unavailable") from None
             with windows_process.verify_socket_owner(
@@ -799,18 +801,25 @@ class WindowsControl:
                     peer.revalidate()
                     method = "GET" if command == "status" else "POST"
                     host_header = f"[::1]:{port}" if family == socket.AF_INET6 else f"127.0.0.1:{port}"
+                    status_detail = "X-Proxy-Status-Detail: summary\r\n" if command == "status" else ""
                     request = (f"{method} /model_proxy/{command} HTTP/1.1\r\n"
                                f"Host: {host_header}\r\nX-Proxy-Admin-Token: {token}\r\n"
-                               "Connection: close\r\nContent-Length: 0\r\n\r\n").encode("ascii")
+                               f"{status_detail}Connection: close\r\nContent-Length: 0\r\n\r\n").encode("ascii")
                     # Send only on the exact socket whose accepted peer was checked;
                     # no redirects, proxy, reconnection or automatic retry.
                     try:
                         sock.sendall(request)
-                        response = http.client.HTTPResponse(sock)
+                    except (TimeoutError, socket.timeout):
+                        raise WindowsControlError("request_timeout", request_stage="send") from None
+                    response = http.client.HTTPResponse(sock)
+                    try:
                         response.begin()
+                    except (TimeoutError, socket.timeout):
+                        raise WindowsControlError("request_timeout", request_stage="response_headers") from None
+                    try:
                         data = response.read(2 * 1024 * 1024 + 1)
                     except (TimeoutError, socket.timeout):
-                        raise WindowsControlError("request_timeout") from None
+                        raise WindowsControlError("request_timeout", request_stage="response_body") from None
                     if len(data) > 2 * 1024 * 1024 or response.length not in (None, 0):
                         raise WindowsControlError("response_unknown")
                     result = json.loads(data.decode("utf-8"))
@@ -829,6 +838,17 @@ class WindowsControl:
                         if not _valid_status_response(result):
                             raise WindowsControlError("response_unknown")
                         return _sanitize_status(result), token
+
+    def _request_status_with_retry(self, active, paths):
+        # Only the read-only status operation is retried. Every attempt opens a
+        # new socket and repeats the complete record, peer and credential proof.
+        for attempt in range(2):
+            try:
+                return self._request(active, paths, "status")
+            except WindowsControlError as exc:
+                if exc.code != "request_timeout" or attempt:
+                    raise
+                time.sleep(0.2)
 
     def _display_status(self, active, paths, result):
         from core.cli._format_ops import (_format_status_from_json, _format_status_header,
@@ -872,7 +892,7 @@ class WindowsControl:
                 active["pid"], active["process_start"], active["executable"])
             if state == "running":
                 self._match_listener(active, listen)
-                self._request(active, paths, "status")
+                self._request_status_with_retry(active, paths)
                 print("model_proxy already running and verified.", file=self.out)
                 return
             self._match_record(active, paths)
@@ -893,6 +913,7 @@ class WindowsControl:
         serve_deadline = None
         ready_record = None
         startup_hint = False
+        last_request_stage = None
         while True:
             if child.poll() is not None:
                 diagnostic, diagnostic_detail = _parse_startup_stderr(capture)
@@ -902,7 +923,8 @@ class WindowsControl:
                 # The detached child may still become ready; do not signal an
                 # unverified process or claim that the attempt had no effect.
                 raise WindowsControlError("startup_unconfirmed", stage=(
-                    "waiting_for_response" if serve_deadline is not None else "waiting_for_ready"))
+                    "waiting_for_response" if serve_deadline is not None else "waiting_for_ready"),
+                    request_stage=last_request_stage)
             # The service closes this pipe only after publishing and checking
             # READY. The fixed hint merely permits an observation: the record,
             # child identity and connected peer still need independent proof.
@@ -938,9 +960,11 @@ class WindowsControl:
                     except WindowsControlError as exc:
                         if exc.code != "request_timeout":
                             raise
+                        last_request_stage = exc.request_stage
                         remaining = serve_deadline - time.monotonic()
                         if remaining <= 0:
-                            raise WindowsControlError("startup_unconfirmed", stage="waiting_for_response") from None
+                            raise WindowsControlError("startup_unconfirmed", stage="waiting_for_response",
+                                                      request_stage=exc.request_stage) from None
                         time.sleep(min(0.5, remaining))
                         continue
                     print("model_proxy started and verified.", file=self.out)
@@ -1057,7 +1081,7 @@ class WindowsControl:
                 changed_endpoint = not self._same_bind_endpoint(active["listen"], listen)
                 if changed_endpoint:
                     self._probe_current_port(listen)
-                result = self._request(active, paths, "status")
+                result = self._request_status_with_retry(active, paths)
                 lines = self._display_status(active, paths, result)
                 self._verify_configuration_endpoint(paths, listen)
                 if changed_endpoint:
@@ -1203,6 +1227,9 @@ class WindowsControl:
                 detail += "; stage=listen_config"
             elif isinstance(exc, RuntimePathsError):
                 detail += "; stage=runtime_config"
+            request_stage = getattr(exc, "request_stage", None)
+            if request_stage in ("connect", "send", "response_headers", "response_body"):
+                detail += f"; request_stage={request_stage}"
             if code == "startup_unconfirmed":
                 detail += "; child may still be running; check status before retrying"
             print(f"Error: {command}: {code}{detail}; state may be unknown.", file=self.err)

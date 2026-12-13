@@ -3861,7 +3861,11 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         # GET /model_proxy/status
         if method == "GET" and path == "/model_proxy/status":
             log.info("admin.status")
-            self._handle_status(cs, cd)
+            # The CLI never displays override counts. Avoid waiting for a
+            # potentially expensive sidecar refresh on its readiness/status
+            # path; ordinary API clients retain the full response by default.
+            omit_counts = self.headers.get("X-Proxy-Status-Detail", "") == "summary"
+            self._handle_status(cs, cd, include_override_counts=not omit_counts)
             return
 
         # POST /model_proxy/reload
@@ -3876,12 +3880,12 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
     # handlers
     # ------------------------------------------------------------------
 
-    def _handle_status(self, cs: "ConfigStore", cd: "CooldownStore"):
+    def _handle_status(self, cs: "ConfigStore", cd: "CooldownStore", *,
+                       include_override_counts: bool = True):
         """回显 supplies/routes + cooldown 剩余秒。
 
         supplies 屏蔽 appkey（只留尾4位），避免明文暴露。
-        每条 strategy 额外补 sidecar_overrides_count（session override 迁移到 sidecar
-        单一存储后，dispatch.session_overrides 恒为空，CLI 需读此字段展示覆盖数）。
+        默认每条 strategy 附带 sidecar_overrides_count；summary 模式不读取该统计。
         """
         supplies = cs.get_supplies()
         safe_supplies: list[dict] = []
@@ -3892,12 +3896,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             safe_supplies.append(item)
 
         strategies = cs.get_strategies()
-        sidecar: SessionOverridesSidecar = self.server.sidecar_store
         strategies_out = []
         for st in strategies:
             st_copy = dict(st) if isinstance(st, dict) else {}
-            ct = st_copy.get("client_token", "")
-            st_copy["sidecar_overrides_count"] = sidecar.count_overrides_for(ct)
+            if include_override_counts:
+                sidecar: SessionOverridesSidecar = self.server.sidecar_store
+                ct = st_copy.get("client_token", "")
+                st_copy["sidecar_overrides_count"] = sidecar.count_overrides_for(ct)
             strategies_out.append(st_copy)
 
         self._send_json(200, {
