@@ -20,7 +20,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(os.name == "nt", "requires native Windows")
+@unittest.skipUnless(os.name == "nt" and os.environ.get("MODEL_PROXY_RUN_NATIVE_LIFECYCLE") == "1",
+                     "requires opted-in native Windows lifecycle environment with working WMI")
 class NativeLifecycleDiagnosticTests(unittest.TestCase):
     def test_owned_project_on_status_off_twice(self):
         from core.cli import windows_control as wc

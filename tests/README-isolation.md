@@ -98,6 +98,20 @@ files run: 141  ok: 114  needs-isolation: 33  本平台不适用: 20  已知红�
 
 worktree 只是源码隔离，不等于数据隔离。此方案**不使用 OS 全域 sandbox**，也不提供抵御恶意代码或同用户并发篡改的安全边界。仅用于已审阅、协作开发中的 Python 代码；核心和 CLI 修改未完成之前，**只运行 `--fixture` 和夹具单测**。不要运行旧 shell CLI、生产服务或主工作区代码。
 
+## Windows 原生生命周期验证
+
+在独立副本的仓库根目录显式运行（需要原生 Windows 和可用的本机 WMI）：
+
+```powershell
+$env:MODEL_PROXY_RUN_NATIVE_LIFECYCLE = '1'
+py -3 -m unittest tests.test_windows_native_lifecycle_diagnostic -v
+Remove-Item Env:MODEL_PROXY_RUN_NATIVE_LIFECYCLE
+```
+
+测试只使用新建临时项目、假配置和本机临时端口，验证两次 `on → status → off`，
+只清理由测试直接创建的子进程。默认不运行；GitHub Windows 环境若 WMI 不可用，
+不能用其他测试通过推断完整生命周期通过。
+
 ## 自动化命令
 
 在此 worktree 根目录：
