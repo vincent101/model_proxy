@@ -137,6 +137,7 @@ class SameSocketControlTests(unittest.TestCase):
         received = self.exercise(wrong_owner=False)
         self.assertEqual(len(received), 1)
         self.assertIn(b"X-Proxy-Admin-Token: fake-only\r\n", received[0])
+        self.assertIn(b"X-Proxy-Status-Detail: summary\r\n", received[0])
 
     def test_foreign_connection_receives_no_bytes(self):
         self.assertEqual(self.exercise(wrong_owner=True), [b""])

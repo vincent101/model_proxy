@@ -144,6 +144,7 @@ class LocalNumericEndpointTests(unittest.TestCase):
             peer.assert_called_once()
             payload = sock.sendall.call_args.args[0]
             self.assertIn(b"Host: 127.0.0.1:32001\r\n", payload)
+            self.assertIn(b"X-Proxy-Status-Detail: summary\r\n", payload)
             self.assertNotIn("fake-admin-token", out.getvalue())
 
 # Standalone fake service. All credentials/configuration are fabricated.

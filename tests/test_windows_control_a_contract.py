@@ -99,6 +99,7 @@ class SharedWindowsContractTests(unittest.TestCase):
         self.assertEqual(entry.call_count, 2)
         sock.sendall.assert_called_once()
         self.assertIn(b"X-Proxy-Admin-Token: fake-only", sock.sendall.call_args.args[0])
+        self.assertNotIn(b"X-Proxy-Status-Detail:", sock.sendall.call_args.args[0])
 
     def test_foreign_occupied_port_does_not_spawn_or_request(self):
         controller = wc.WindowsControl(ROOT, config_path=CONFIG, out=io.StringIO(), err=io.StringIO())

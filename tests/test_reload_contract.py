@@ -1,12 +1,14 @@
 """Reload semantics with fake files and direct in-memory handlers; no sockets."""
+import http.client
 import json
 import os
 import tempfile
 import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import os
 import sys
@@ -308,7 +310,7 @@ class ReloadContractTests(unittest.TestCase):
         sent.clear()
         handler.path = "/model_proxy/status"
         handler.headers = {"X-Proxy-Admin-Token": "FAKE_NEW_ADMIN"}
-        handler._handle_status = lambda cs, cd: handler._send_json(200, {"ok": True})
+        handler._handle_status = lambda cs, cd, **kwargs: handler._send_json(200, {"ok": True})
         handler._dispatch_control("GET")
         self.assertEqual(sent, [(200, {"ok": True})])
 
@@ -425,6 +427,95 @@ class ReloadContractTests(unittest.TestCase):
         self.assertTrue(store.maybe_reload())
         self.assertEqual(cooldown.clear_calls, 1)
         self.assertEqual(store._config['generation'], 'B')
+
+    def test_summary_status_does_not_wait_for_sidecar_and_default_keeps_count(self):
+        store = ConfigStore(self.path)
+        store._config['strategies'] = [{'client_token': 'fake', 'route_id': 'route'}]
+        sidecar = Mock()
+        sidecar.count_overrides_for.return_value = 7
+        handler, sent = self.handler()
+        handler.server = SimpleNamespace(config_store=store, cooldown_store=FakeCooldown(),
+                                         sidecar_store=sidecar)
+        handler.path = '/model_proxy/status'
+        handler.headers = {'X-Proxy-Admin-Token': 'FAKE_ADMIN',
+                           'X-Proxy-Status-Detail': 'summary'}
+        handler._dispatch_control('GET')
+        self.assertEqual(sent[-1][0], 200)
+        self.assertNotIn('sidecar_overrides_count', sent[-1][1]['strategies'][0])
+        sidecar.count_overrides_for.assert_not_called()
+        handler.headers.pop('X-Proxy-Status-Detail')
+        handler._dispatch_control('GET')
+        self.assertEqual(sent[-1][1]['strategies'][0]['sidecar_overrides_count'], 7)
+        sidecar.count_overrides_for.assert_called_once_with('fake')
+
+    def test_summary_status_does_not_bypass_authentication(self):
+        store = ConfigStore(self.path)
+        handler, sent = self.handler()
+        sidecar = Mock()
+        handler.server = SimpleNamespace(config_store=store, cooldown_store=FakeCooldown(),
+                                         sidecar_store=sidecar)
+        handler.path = '/model_proxy/status'
+        handler.headers = {'X-Proxy-Admin-Token': 'wrong', 'X-Proxy-Status-Detail': 'summary'}
+        handler._dispatch_control('GET')
+        self.assertEqual(sent[-1][0], 401)
+        sidecar.count_overrides_for.assert_not_called()
+
+    def test_summary_status_responds_while_real_sidecar_lock_is_held(self):
+        from core.commands import SessionOverridesSidecar
+        store = ConfigStore(self.path)
+        store._config['strategies'] = [{'client_token': 'fake', 'route_id': 'route'}]
+        sidecar = SessionOverridesSidecar(self.root / 'fake-sidecar.json')
+        server = ThreadingHTTPServer(('127.0.0.1', 0), ModelProxyHandler)
+        server.config_store = store
+        server.cooldown_store = FakeCooldown()
+        server.sidecar_store = sidecar
+        server.host_validator = None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        sidecar._lock.acquire()
+        calls = []
+        original_count = sidecar.count_overrides_for
+        def tracked_count(token):
+            calls.append(token)
+            return original_count(token)
+        sidecar.count_overrides_for = tracked_count
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+            try:
+                conn.request('GET', '/model_proxy/status', headers={
+                    'X-Proxy-Admin-Token': 'FAKE_ADMIN', 'X-Proxy-Status-Detail': 'summary'})
+                response = conn.getresponse()
+                body = json.loads(response.read())
+                self.assertEqual(response.status, 200)
+                self.assertNotIn('sidecar_overrides_count', body['strategies'][0])
+                from core.cli._format_ops import _format_status_from_json
+                legacy = dict(body, strategies=[dict(body['strategies'][0],
+                                                     sidecar_overrides_count=0)])
+                options = dict(config_path=str(self.path), totals_path=str(self.root / 'fake-totals.json'),
+                               log_path=str(self.root / 'fake-log'),
+                               sessions_dir=self.root / 'fake-sessions',
+                               codex_sessions_dir=self.root / 'fake-codex')
+                self.assertEqual(_format_status_from_json(body, **options),
+                                 _format_status_from_json(legacy, **options))
+            finally:
+                conn.close()
+            self.assertEqual(calls, [])
+            legacy = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=0.2)
+            try:
+                legacy.request('GET', '/model_proxy/status', headers={
+                    'X-Proxy-Admin-Token': 'FAKE_ADMIN'})
+                with self.assertRaises(TimeoutError):
+                    legacy.getresponse()
+                self.assertEqual(calls, ['fake'])
+            finally:
+                legacy.close()
+        finally:
+            sidecar._lock.release()
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(sidecar.count_overrides_for('fake'), 0)
 
     def test_parse_and_cooldown_failures_report_both_known_states(self):
         store, cooldown = ConfigStore(self.path), FakeCooldown(fail_clear=True)

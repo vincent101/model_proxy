@@ -801,9 +801,10 @@ class WindowsControl:
                     peer.revalidate()
                     method = "GET" if command == "status" else "POST"
                     host_header = f"[::1]:{port}" if family == socket.AF_INET6 else f"127.0.0.1:{port}"
+                    status_detail = "X-Proxy-Status-Detail: summary\r\n" if command == "status" else ""
                     request = (f"{method} /model_proxy/{command} HTTP/1.1\r\n"
                                f"Host: {host_header}\r\nX-Proxy-Admin-Token: {token}\r\n"
-                               "Connection: close\r\nContent-Length: 0\r\n\r\n").encode("ascii")
+                               f"{status_detail}Connection: close\r\nContent-Length: 0\r\n\r\n").encode("ascii")
                     # Send only on the exact socket whose accepted peer was checked;
                     # no redirects, proxy, reconnection or automatic retry.
                     try:
