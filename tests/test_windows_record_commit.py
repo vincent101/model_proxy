@@ -249,6 +249,22 @@ class WindowsRecordCommitTests(unittest.TestCase):
         self.assertEqual(discovery.read_instance_record(self.STATE, "install.json"), self.install)
         self.assertFalse(locks._windows_release_unknown)
 
+    def test_slow_revalidation_does_not_restart_reservation_after_deadline(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        api = SimpleNamespace(open_replace_reservation=Mock(side_effect=win._error(32, operation="reserve")))
+        held = SimpleNamespace(_windows_guard=object(), _windows_lease=object())
+        lease = SimpleNamespace(revalidate=Mock())
+        with patch("time.monotonic", side_effect=[0.0, 1.0, 16.0]), \
+             patch("time.sleep") as slept, patch.object(locks, "_windows_verify_guard"):
+            with self.assertRaises(discovery.PreflightError) as caught:
+                discovery._windows_reserve_replace_target("fake", None, api,
+                                                          {"fake": lease}, held, held, timeout=15)
+        self.assertEqual(caught.exception.code, "record_busy")
+        api.open_replace_reservation.assert_called_once()
+        lease.revalidate.assert_called_once()
+        slept.assert_not_called()
+
     def test_nonsharing_reservation_failure_is_not_retried(self):
         self.write()
         with patch.object(self.fs, "open_replace_reservation", side_effect=win._error(5, operation="reserve")) as opened, \

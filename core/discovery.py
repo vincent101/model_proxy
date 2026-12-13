@@ -1659,7 +1659,11 @@ def _windows_reserve_replace_target(target, original, api, scope, anchor, legacy
     import time
     from core import platform_lock as locks, platform_windows as win, windows_acl
     deadline = time.monotonic() + timeout
+    first_attempt = True
     while True:
+        if not first_attempt and time.monotonic() >= deadline:
+            raise PreflightError("record_busy", "Record has active readers")
+        first_attempt = False
         try:
             owner = win.WindowsFileHandle(api.open_replace_reservation(target), api)
             break
@@ -1673,6 +1677,11 @@ def _windows_reserve_replace_target(target, original, api, scope, anchor, legacy
                 lease.revalidate()
             locks._windows_verify_guard(anchor._windows_guard, anchor._windows_lease)
             locks._windows_verify_guard(legacy._windows_guard, legacy._windows_lease)
+            # Revalidation can itself be slow on Windows. Do not start a new
+            # attempt after the wait budget has expired.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PreflightError("record_busy", "Record has active readers") from None
             time.sleep(min(0.1, remaining))
     try:
         identity = win.file_identity(owner.handle, backend=api)
