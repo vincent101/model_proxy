@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class NativeLifecycleDiagnosticTests(unittest.TestCase):
     def test_owned_project_on_status_off_twice(self):
         from core.cli import windows_control as wc
+        # Load the helper before instrumenting Popen: its ownership contract
+        # intentionally requires the original native Popen class.
+        from core.cli import windows_command_line  # noqa: F401
         from core.runtime_paths import DEFAULTS
         from core import platform_windows as win
 
