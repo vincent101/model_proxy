@@ -5,6 +5,7 @@ production configuration, credentials or real runtime paths are accessed.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -48,6 +49,71 @@ class NativeRecordReadRaceTests(unittest.TestCase):
         self.api.replace_existing(str(self.target), str(self.source))
         self.assertEqual(self.target.read_bytes(), b'{"state":"READY"}')
         self.assertFalse(self.source.exists())
+
+    def test_actual_cli_active_reader_blocks_cross_process_record_replace(self):
+        from core.cli.windows_control import WindowsControl
+        from core.runtime_paths import PATH_KEYS
+
+        state = self.project / ".runtime"
+        self.api.create_private_directory(str(state), user_sid=self.sid)
+        target, source = state / "active.json", state / "ready.tmp"
+        record = {
+            "schema": 3, "record": "active", "state": "STARTING",
+            "project_root": str(self.project), "pid": 4321,
+            "process_start": {"kind": "windows_filetime", "ticks_100ns": 12345},
+            "executable": str(self.project / "fake-python.exe"),
+            "entry": str(self.project / "core" / "cli" / "model_proxy.py"),
+            "config": str(self.project / "config" / "fake.json"),
+            "instance_nonce": "a" * 32,
+            "listen": {"host": "127.0.0.1", "port": 12345},
+            "runtime_paths": {key: str(state / (key + ".fake")) for key in PATH_KEYS},
+        }
+        self._create_private(target, json.dumps(record).encode())
+        self._create_private(source, json.dumps(dict(record, state="READY")).encode())
+        control = WindowsControl(str(self.project), config_path=record["config"])
+        entered, release = threading.Event(), threading.Event()
+        outcome = {}
+        original = self.win._NativeAPI.read_all
+
+        def gated_read(api, handle, *, max_bytes=None):
+            entered.set()
+            if not release.wait(60):
+                raise RuntimeError("fixture CLI read release timed out")
+            return original(api, handle, max_bytes=max_bytes)
+
+        def reader():
+            try:
+                outcome["value"] = control._active()
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=reader, daemon=True)
+        with patch.object(self.win._NativeAPI, "read_all", new=gated_read):
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(45), "CLI reader did not reach protected file read: "
+                                + repr(outcome.get("error")))
+                child_code = (
+                    "import sys; from core.platform_windows import _NativeAPI; api=_NativeAPI(); "
+                    "\ntry: api.replace_existing(sys.argv[1],sys.argv[2])"
+                    "\nexcept OSError as e: print('WINERROR='+str(getattr(e,'winerror',None))); sys.exit(10)"
+                    "\nelse: print('REPLACE_OK')\n"
+                )
+                child = subprocess.run([sys.executable, "-B", "-c", child_code, str(target), str(source)],
+                                       cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, timeout=30)
+                self.assertEqual(child.returncode, 10, (child.stdout, child.stderr))
+                self.assertEqual(child.stdout.strip(), "WINERROR=32")
+            finally:
+                release.set()
+                thread.join(65)
+        self.assertFalse(thread.is_alive(), "CLI record reader did not finish")
+        if "error" in outcome:
+            raise AssertionError("CLI record reader failed") from outcome["error"]
+        self.assertEqual(outcome["value"], record)
+        self.assertTrue(source.exists())
+        self.api.replace_existing(str(target), str(source))
+        self.assertEqual(json.loads(target.read_bytes())["state"], "READY")
 
     def test_protected_product_read_blocks_replace_in_another_process(self):
         # Pause the actual read_guarded_file after it has opened and verified
