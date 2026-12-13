@@ -20,8 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(os.name == "nt" and os.environ.get("MODEL_PROXY_RUN_NATIVE_LIFECYCLE") == "1",
-                     "requires opted-in native Windows lifecycle environment with working WMI")
+@unittest.skipUnless(os.name == "nt", "native Windows only; isolated temporary fixture")
 class NativeLifecycleDiagnosticTests(unittest.TestCase):
     def test_owned_project_on_status_off_twice(self):
         from core.cli import windows_control as wc
@@ -82,14 +81,28 @@ class NativeLifecycleDiagnosticTests(unittest.TestCase):
                     os.environ.pop("MODEL_PROXY_PORT", None)
                     os.environ.pop("MODEL_PROXY_PROVIDER_SETTINGS", None)
                     for cycle in (1, 2):
+                        previous_count = len(owned)
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         rc = control.on()
                         self.assertEqual(rc, 0, f"cycle {cycle} on: {err.getvalue()}")
                         self.assertIn("started and verified", out.getvalue())
-                        self.assertEqual(len(owned), cycle)
+                        self.assertEqual(len(owned), previous_count + 1)
+                        old = owned[-1]
+                        self.assertIsNone(old.poll())
+                        out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
+                        self.assertEqual(control.status(), 0, err.getvalue())
+                        self.assertIn("running and verified", out.getvalue())
+                        out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
+                        rc = control.restart()
+                        self.assertEqual(rc, 0, f"cycle {cycle} restart: {err.getvalue()}")
+                        self.assertIn("started and verified", out.getvalue())
+                        self.assertEqual(len(owned), previous_count + 2)
+                        self.assertIsNotNone(old.poll())
+                        self.assertNotEqual(owned[-1].pid, old.pid)
                         self.assertIsNone(owned[-1].poll())
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         self.assertEqual(control.status(), 0, err.getvalue())
+                        self.assertIn(f"pid {owned[-1].pid}", out.getvalue())
                         self.assertIn("running and verified", out.getvalue())
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         self.assertEqual(control.off(), 0, err.getvalue())

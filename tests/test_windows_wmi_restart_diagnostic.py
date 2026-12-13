@@ -41,7 +41,7 @@ class WindowsWmiDiagnostic(unittest.TestCase):
         states.append(("direct", direct, round(time.monotonic()-start, 2)))
         start = time.monotonic()
         try:
-            value = cmd.PowerShellWmiReader(timeout=20).read_command_line(os.getpid())
+            value = cmd.PowerShellWmiReader(timeout=5).read_command_line(os.getpid())
             observed = "ok" if value else "empty"
         except cmd.CommandLineObservationError as exc:
             observed = exc.code
