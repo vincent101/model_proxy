@@ -50,6 +50,47 @@ class NativeRecordReadRaceTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b'{"state":"READY"}')
         self.assertFalse(self.source.exists())
 
+    def _open_delete_reservation(self, path):
+        import ctypes
+        # DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES; share read/write/delete.
+        handle = self.api._kernel.CreateFileW(str(path), 0x00030080, 0x7, None,
+                                              3, 0x00200000, None)
+        if handle is None or handle == self.win.INVALID_HANDLE_VALUE:
+            error = OSError("fake fixture reservation failed")
+            error.winerror = ctypes.get_last_error()
+            raise error
+        return handle
+
+    def test_delete_reservation_blocks_new_read_but_permits_replace(self):
+        # A no-mutation OS reservation is held only on fake fixture files.
+        reservation = self._open_delete_reservation(self.target)
+        try:
+            with self.assertRaises(OSError) as caught:
+                self.api.open_read_file(str(self.target))
+            self.assertEqual(caught.exception.winerror, 32)
+            self.api.replace_existing(str(self.target), str(self.source))
+        finally:
+            self.api.close(reservation)
+        self.assertEqual(self.target.read_bytes(), b'{"state":"READY"}')
+        self.assertFalse(self.source.exists())
+
+    def test_existing_reader_blocks_delete_reservation_before_write(self):
+        reader = self.api.open_read_file(str(self.target))
+        try:
+            with self.assertRaises(OSError) as caught:
+                self._open_delete_reservation(self.target)
+            self.assertEqual(caught.exception.winerror, 32)
+            self.assertEqual(self.target.read_bytes(), b'{"state":"STARTING"}')
+            self.assertTrue(self.source.exists())
+        finally:
+            self.api.close(reader)
+        reservation = self._open_delete_reservation(self.target)
+        try:
+            self.api.replace_existing(str(self.target), str(self.source))
+        finally:
+            self.api.close(reservation)
+        self.assertEqual(self.target.read_bytes(), b'{"state":"READY"}')
+
     def test_actual_cli_active_reader_blocks_cross_process_record_replace(self):
         from core.cli.windows_control import WindowsControl
         from core.runtime_paths import PATH_KEYS
