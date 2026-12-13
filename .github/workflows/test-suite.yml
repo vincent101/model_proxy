@@ -63,6 +63,9 @@ jobs:
         run: |
           python -c "import platform,sys; print(platform.platform()); print(sys.version)"
 
+      - name: Native Windows control regressions
+        run: python -m unittest tests.test_windows_ready_retry tests.test_windows_control_a_socket
+
       - name: Run unit suite (per-file isolation)
         # run_unit_suite.py 对每个文件起独立进程：Windows 仿真用例会临时改写
         # os.name，同进程跨文件串联会互相污染。

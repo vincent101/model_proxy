@@ -59,6 +59,15 @@ class ReadyRetryTests(unittest.TestCase):
         self.child.terminate.assert_not_called()
         self.child.kill.assert_not_called()
 
+    def test_startup_unconfirmed_includes_last_timeout_stage(self):
+        error = wc.WindowsControlError("request_timeout", request_stage="response_headers")
+        with self.assertRaises(wc.WindowsControlError) as caught:
+            self.run_start([error] * 6)
+        self.assertEqual(caught.exception.stage, "waiting_for_response")
+        self.assertEqual(caught.exception.request_stage, "response_headers")
+        self.child.terminate.assert_not_called()
+        self.child.kill.assert_not_called()
+
     def test_peer_identity_failure_is_not_retried(self):
         with self.assertRaises(wc.WindowsControlError) as caught:
             self.run_start([wc.WindowsControlError("record_endpoint_changed")])
@@ -187,6 +196,7 @@ class RequestTimeoutTests(unittest.TestCase):
             with self.assertRaises(wc.WindowsControlError) as caught:
                 control._request(RECORD, PATHS, "status")
         self.assertEqual(caught.exception.code, "request_timeout")
+        self.assertEqual(caught.exception.request_stage, "connect")
         sock.sendall.assert_not_called()
 
     def test_response_timeout_is_classified_without_retrying_reload(self):
@@ -212,7 +222,130 @@ class RequestTimeoutTests(unittest.TestCase):
             with self.assertRaises(wc.WindowsControlError) as caught:
                 control._request(RECORD, PATHS, "reload")
         self.assertEqual(caught.exception.code, "request_timeout")
+        self.assertEqual(caught.exception.request_stage, "response_headers")
         sock.sendall.assert_called_once()
+
+    def test_send_and_body_timeouts_have_distinct_fixed_stages(self):
+        for failing, stage in (("send", "send"), ("read", "response_body")):
+            with self.subTest(failing=failing):
+                control = wc.WindowsControl(ROOT, config_path=CONFIG)
+                sock = Mock()
+                sock.__enter__ = Mock(return_value=sock)
+                sock.__exit__ = Mock(return_value=False)
+                peer = Mock()
+                peer.__enter__ = Mock(return_value=peer)
+                peer.__exit__ = Mock(return_value=False)
+                peer.endpoint = SimpleNamespace(family=wc.socket.AF_INET,
+                                                peer_ip=b"\x7f\x00\x00\x01",
+                                                peer_port=RECORD["listen"]["port"])
+                snapshot = Mock(exists=True, contents=json.dumps({"admin_token": "fake-only"}).encode())
+                response = Mock()
+                if failing == "send":
+                    sock.sendall.side_effect = TimeoutError("sensitive detail")
+                else:
+                    response.read.side_effect = TimeoutError("sensitive detail")
+                with patch.object(wc.socket, "socket", return_value=sock), \
+                     patch.object(wc.windows_process, "verify_socket_owner", return_value=peer), \
+                     patch.object(control, "_verify_entry"), \
+                     patch("core.windows_secure_files.capture_target",
+                           return_value=contextlib.nullcontext(snapshot)), \
+                     patch.object(wc.http.client, "HTTPResponse", return_value=response):
+                    with self.assertRaises(wc.WindowsControlError) as caught:
+                        control._request(RECORD, PATHS, "status")
+                self.assertEqual((caught.exception.code, caught.exception.request_stage),
+                                 ("request_timeout", stage))
+                self.assertNotIn("sensitive", str(caught.exception))
+
+    def test_status_retry_only_for_timeout_and_with_full_fresh_request(self):
+        control = wc.WindowsControl(ROOT, config_path=CONFIG)
+        answer = ({"supplies": []}, "fake-only")
+        for error, calls in ((wc.WindowsControlError("request_timeout", request_stage="response_headers"), 2),
+                             (wc.WindowsControlError("record_changed"), 1)):
+            with self.subTest(error=error.code), \
+                 patch.object(control, "_request", side_effect=[error, answer]) as request, \
+                 patch.object(wc.time, "sleep") as sleep:
+                if calls == 2:
+                    self.assertEqual(control._request_status_with_retry(RECORD, PATHS), answer)
+                    sleep.assert_called_once_with(0.2)
+                else:
+                    with self.assertRaises(wc.WindowsControlError) as caught:
+                        control._request_status_with_retry(RECORD, PATHS)
+                    self.assertEqual(caught.exception.code, "record_changed")
+                    sleep.assert_not_called()
+                self.assertEqual(request.call_count, calls)
+                self.assertTrue(all(c.args == (RECORD, PATHS, "status") for c in request.call_args_list))
+
+    def test_public_status_retries_then_verifies_configuration(self):
+        out, err = io.StringIO(), io.StringIO()
+        control = wc.WindowsControl(ROOT, config_path=CONFIG, out=out, err=err)
+        answer = ({"supplies": [], "routes": [], "strategies": [], "cooldown": {}}, "fake-admin")
+        with patch.object(wc.os, "name", "nt"), \
+             patch.object(control, "_configuration", return_value=(PATHS, RECORD["listen"])), \
+             patch.object(control, "_locator_hint", return_value=True), \
+             patch.object(control, "_active", return_value=RECORD), \
+             patch.object(wc.windows_process, "recorded_process_state", return_value="running"), \
+             patch.object(control, "_request", side_effect=[
+                 wc.WindowsControlError("request_timeout", request_stage="response_headers"), answer]) as request, \
+             patch.object(control, "_display_status", return_value=["header"]), \
+             patch.object(control, "_verify_configuration_endpoint") as verify, \
+             patch.object(wc.time, "sleep"):
+            self.assertEqual(control.status(), 0, err.getvalue())
+        self.assertEqual(request.call_count, 2)
+        verify.assert_called_once()
+        self.assertIn("running and verified", out.getvalue())
+
+    def test_public_status_timeout_does_not_report_success_and_shows_stage(self):
+        out, err = io.StringIO(), io.StringIO()
+        control = wc.WindowsControl(ROOT, config_path=CONFIG, out=out, err=err)
+        with patch.object(wc.os, "name", "nt"), \
+             patch.object(control, "_configuration", return_value=(PATHS, RECORD["listen"])), \
+             patch.object(control, "_locator_hint", return_value=True), \
+             patch.object(control, "_active", return_value=RECORD), \
+             patch.object(wc.windows_process, "recorded_process_state", return_value="running"), \
+             patch.object(control, "_request", side_effect=wc.WindowsControlError(
+                 "request_timeout", request_stage="response_headers")) as request, \
+             patch.object(wc.time, "sleep"):
+            self.assertEqual(control.status(), 1)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("request_stage=response_headers", err.getvalue())
+        self.assertIn("state may be unknown", err.getvalue())
+
+    def test_public_reload_timeout_is_not_retried(self):
+        out, err = io.StringIO(), io.StringIO()
+        control = wc.WindowsControl(ROOT, config_path=CONFIG, out=out, err=err)
+        failure = wc.WindowsControlError("request_timeout", request_stage="response_headers")
+        with patch.object(wc.os, "name", "nt"), \
+             patch.object(control, "_configuration", return_value=(PATHS, RECORD["listen"])), \
+             patch.object(control, "_locked", return_value=contextlib.nullcontext()), \
+             patch.object(control, "_active", return_value=RECORD), \
+             patch.object(wc.windows_process, "recorded_process_state", return_value="running"), \
+             patch.object(control, "_request", side_effect=failure) as request:
+            self.assertEqual(control._run_lifecycle("reload"), 1)
+        request.assert_called_once_with(RECORD, PATHS, "reload")
+        self.assertNotIn("succeeded", out.getvalue().lower())
+        self.assertIn("request_stage=response_headers", err.getvalue())
+
+    def test_public_error_only_emits_whitelisted_request_stages(self):
+        out, err = io.StringIO(), io.StringIO()
+        control = wc.WindowsControl(ROOT, config_path=CONFIG, out=out, err=err)
+        failure = wc.WindowsControlError("request_timeout", request_stage="secret-user-data")
+        with patch.object(wc.os, "name", "nt"), \
+             patch.object(control, "_configuration", side_effect=failure):
+            self.assertEqual(control.status(), 1)
+        self.assertNotIn("secret-user-data", err.getvalue())
+        self.assertNotIn("request_stage", err.getvalue())
+
+    def test_status_retry_exhaustion_keeps_last_fixed_stage(self):
+        control = wc.WindowsControl(ROOT, config_path=CONFIG)
+        with patch.object(control, "_request", side_effect=[
+                wc.WindowsControlError("request_timeout", request_stage="connect"),
+                wc.WindowsControlError("request_timeout", request_stage="response_body")]) as request, \
+             patch.object(wc.time, "sleep"):
+            with self.assertRaises(wc.WindowsControlError) as caught:
+                control._request_status_with_retry(RECORD, PATHS)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(caught.exception.request_stage, "response_body")
 
 
 if __name__ == "__main__":
