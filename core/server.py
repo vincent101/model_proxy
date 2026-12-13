@@ -49,6 +49,8 @@ from .providers import catpaw_cli as cli_provider
 from .providers import catpaw_ide as ide_provider
 from .providers import http_compat as _http_compat
 from .item_id_normalize import sanitize_responses_input_ids
+from .toolref_guard import (ToolRefConvertStore, buffered_success as toolref_buffered_success,
+                            convert_toolref_blocks, is_candidate_rejection)
 from .thinking_guard import (
     CountTokensUnsupportedStore,
     ThinkingStripStore,
@@ -2374,6 +2376,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             # thinking 剥离重试观测：签名 400 触发 learn+剥离重试时置 1
             # （低频高价值，对齐 body_error/nudge_rewritten 先例）。
             "thinking_strip": 0,
+            "toolref_convert": 0, "toolref_retry": 0, "toolref_learn": 0,
+            "client_writeback": "",
             "response_committed": 0, "stream_integrity": "",
             "terminal_status": "", "terminal_reason": "", "first_event_ms": "",
         }
@@ -2414,7 +2418,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 "usage_in=%s usage_out=%s token=%s session=%s "
                 "route_failover=%s builtin=%s budget_retried=%s budget_truncated=%s "
                 "stop_reason=%s final_error=%s body_error=%s nudge_rewritten=%s "
-                "thinking_strip=%s "
+                "thinking_strip=%s toolref_convert=%s toolref_retry=%s toolref_learn=%s "
                 "response_committed=%s "
                 "stream_integrity=%s terminal_status=%s terminal_reason=%s first_event_ms=%s",
                 ms, a["status"], a["source"], a["operation"],
@@ -2426,6 +2430,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 re.sub(r"\s+", "_", a["final_error"][:80]),
                 a["body_error"],
                 a["nudge_rewritten"], a["thinking_strip"],
+                a.get("toolref_convert", 0), a.get("toolref_retry", 0), a.get("toolref_learn", 0),
                 a["response_committed"],
                 a["stream_integrity"],
                 a["terminal_status"], a["terminal_reason"], a["first_event_ms"])
@@ -2773,6 +2778,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         _reasoning_retried = False   # reasoning 语法重试只做一次，作用域覆盖整个请求周期
         _thinking_strip_retried = False   # thinking 签名 400 剥离重试只做一次（与语法重试独立互不消耗）
         _tool_strict_retried = False      # Responses strict:false 被拒后的 strict:true 重试只做一次
+        _toolref_store = getattr(self.server, "toolref_store", None)
+        _toolref_retried = set()
+        _toolref_pending = None  # (route index, supply id), consumed before one attempt
         # raw_intent 必须在循环外、基于客户端原始 body_json 只 decode 一次。
         # body_json 在循环体内会被原地改写（model 改写为 target_model、reasoning_wire
         # 通过 apply_fields 写回），若在循环内重新 decode，第二轮起会对"已被上一轮写入
@@ -2893,7 +2901,19 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             route_exhausted = False
 
             while True:
-                supply = select_supply(supplies_list, supply_map, cd, tried_set)
+                _toolref_probe = False
+                if _toolref_pending is not None:
+                    _pending_route, _pending_id = _toolref_pending
+                    _toolref_pending = None
+                    if (_pending_route == candidate_idx and _pending_id in supplies_list
+                            and _pending_id in supply_map and _pending_id not in tried_set
+                            and not cd.is_cooling(_pending_id)):
+                        supply = supply_map[_pending_id]
+                        _toolref_probe = True
+                    else:
+                        supply = select_supply(supplies_list, supply_map, cd, tried_set)
+                else:
+                    supply = select_supply(supplies_list, supply_map, cd, tried_set)
                 if supply is None:
                     log.warning("all supplies failed or cooling: route=%s tier=%s",
                                 route.get("id"), tier)
@@ -3112,6 +3132,18 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     send_body = json.dumps(anthropic_body, ensure_ascii=False).encode("utf-8")
                     # target_url 已在分支前统一算好（supply.url 现在已是完整 /v1/messages 端点）
 
+                # Conversion is per-attempt and never mutates the shared body.
+                _toolref_converted = 0
+                if (_toolref_store is not None and _handler == CATPAW_IDE
+                        and source == "anthropic" and target == "anthropic"
+                        and mode == PASSTHROUGH
+                        and (_toolref_probe or _toolref_store.snapshot(supply_id))):
+                    _converted_body, _toolref_converted = convert_toolref_blocks(body_json)
+                    if _toolref_converted:
+                        send_body = json.dumps(_converted_body, ensure_ascii=False).encode("utf-8")
+                        self._acc["toolref_convert"] = _toolref_converted
+                        log.info("toolref_convert: supply=%s count=%d", supply_id, _toolref_converted)
+
                 # ---- 出站鉴权与传输：按 provider 静态分流 ----
                 # legacy_http：原有 appkey + urllib 路径，逐字不变。
                 # catpaw_ide：凭据只读 + Go 桥（Anthropic 进 / Anthropic 出）。
@@ -3232,6 +3264,22 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                                       # 重新算 reasoning_wire 时 select_variant 命中刚学到的偏好，
                                       # 自动改对语法后重发
 
+                    if (resp_status == 400 and _toolref_store is not None
+                            and _handler == CATPAW_IDE and source == "anthropic"
+                            and target == "anthropic" and mode == PASSTHROUGH
+                            and not _toolref_probe and not _toolref_converted
+                            and supply_id not in _toolref_retried
+                            and not _toolref_store.snapshot(supply_id)
+                            and is_candidate_rejection(resp_body)):
+                        _, _count = convert_toolref_blocks(body_json)
+                        if _count:
+                            _toolref_retried.add(supply_id)
+                            _toolref_pending = (candidate_idx, supply_id)
+                            self._acc["toolref_retry"] = 1
+                            log.info("toolref_retry: supply=%s count=%d", supply_id, _count)
+                            e.close()
+                            continue
+
                     # 上游非 2xx 的正文同样过 body_error_rules：允许把
                     # "模型不可用/目录无此模型" 这类**确定性**错误映射成虚拟
                     # errorcode，配更长冷却（如 21600s），避免按 400 的 5s 冷却
@@ -3300,6 +3348,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     # provider 可选：延迟提交 + 正文错误嗅探（CatPaw IDE 的额度耗尽
                     # 是「200 + 正常流 + 错误文案」，只有提前拦截才能静默 failover）。
                     _sniff = (_handler == CATPAW_IDE and ide_provider.sniff_body_error())
+                    self._acc["client_writeback"] = ""
+                    self._acc["_toolref_capture_writeback"] = bool(_toolref_probe and _toolref_converted)
+                    self._acc["_toolref_short_write"] = False
                     _sniff_hit = self._write_streaming_response(
                         resp_status, list(resp.getheaders()), resp, source, sniff=_sniff)
                     if _sniff_hit:
@@ -3321,6 +3372,16 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                                 source, 503,
                                 f"upstream returned body error: {_sniff_hit}"))
                         return
+                    if (_toolref_probe and _toolref_converted and resp_status == 200
+                            and self._acc.get("response_committed") == 1
+                            and self._acc.get("stream_integrity") == "valid"
+                            and self._acc.get("terminal_status") == "completed"
+                            and self._acc.get("client_writeback") == "ok"
+                            and self._acc.get("_body_error_cooldown_attempt")
+                                != (self._acc["attempts"], supply_id)):
+                        _toolref_store.learn(supply_id)
+                        self._acc["toolref_learn"] = 1
+                        log.info("toolref_learn: supply=%s", supply_id)
                     if (self._acc.get("stop_reason") in (
                             "max_tokens", "incomplete:max_output_tokens")
                             and not self._acc.get("stream_content")):
@@ -3389,8 +3450,15 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._acc["stop_reason"] = _st
                     except Exception:
                         pass
+                    self._acc["client_writeback"] = ""
                     self._write_buffered_response(
                         resp_status, list(resp.getheaders()), resp_body)
+                    if (_toolref_probe and _toolref_converted and resp_status == 200
+                            and self._acc.get("client_writeback") == "ok"
+                            and toolref_buffered_success(resp_body)):
+                        _toolref_store.learn(supply_id)
+                        self._acc["toolref_learn"] = 1
+                        log.info("toolref_learn: supply=%s", supply_id)
                     resp.close()
                     return
 
@@ -4134,10 +4202,15 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     f"stream ended without terminal: {result.reason}", reason=result.reason)
                 self._record_stream_error(err)
                 self._write_sse_chunk(stream_error_event_for_source(source, err))
-            self.wfile.write(b"0\r\n\r\n")
+            final_written = self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            if hasattr(self, "_acc"):
+                short = (self._acc.get("_toolref_capture_writeback")
+                         and (self._acc.get("_toolref_short_write") or final_written != 5))
+                self._acc["client_writeback"] = "short_write" if short else "ok"
         except (BrokenPipeError, ConnectionResetError, OSError):
             if hasattr(self, "_acc"):
+                self._acc["client_writeback"] = "client_disconnect"
                 self._acc["stream_integrity"] = "client_disconnect"
             self.close_connection = True
             log.info("passthrough client disconnected")
@@ -4240,9 +4313,12 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
-            self.wfile.write(body)
+            written = self.wfile.write(body)
+            if hasattr(self, "_acc"):
+                self._acc["client_writeback"] = ("ok" if written == len(body) else "short_write")
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            if hasattr(self, "_acc"):
+                self._acc["client_writeback"] = "client_disconnect"
 
     # ------------------------------------------------------------------
     # 转换流式写回（全新：组合3 正向 / 组合4 反向）
@@ -4278,9 +4354,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         if started is not None and self._acc.get("first_event_ms", "") == "":
             self._acc["first_event_ms"] = max(
                 0, int((time.monotonic() - started) * 1000))
-        self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
-        self.wfile.write(data)
-        self.wfile.write(b"\r\n")
+        header = f"{len(data):X}\r\n".encode("ascii")
+        header_written = self.wfile.write(header)
+        body_written = self.wfile.write(data)
+        end_written = self.wfile.write(b"\r\n")
+        if (hasattr(self, "_acc") and self._acc.get("_toolref_capture_writeback")
+                and (header_written != len(header) or body_written != len(data) or end_written != 2)):
+            self._acc["_toolref_short_write"] = True
         self.wfile.flush()
 
     def _write_translated_stream(self, upstream_resp, adapter) -> None:
@@ -6040,6 +6120,7 @@ def _run_bound_server(server, config_path, listen_cfg, config_store, state_dir, 
     server.stream_health_store = stream_health_store  # type: ignore[attr-defined]
     server.pref_store = pref_store        # type: ignore[attr-defined]
     server.thinking_strip_store = thinking_strip_store  # type: ignore[attr-defined]
+    server.toolref_store = ToolRefConvertStore()  # type: ignore[attr-defined]
     tool_strict_store = ToolStrictStore()
     server.tool_strict_store = tool_strict_store  # type: ignore[attr-defined]
     count_tokens_store = CountTokensUnsupportedStore()
