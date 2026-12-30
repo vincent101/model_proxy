@@ -50,7 +50,8 @@ from .providers import catpaw_ide as ide_provider
 from .providers import http_compat as _http_compat
 from .item_id_normalize import sanitize_responses_input_ids
 from .toolref_guard import (ToolRefConvertStore, buffered_success as toolref_buffered_success,
-                            convert_toolref_blocks, is_candidate_rejection)
+                            classify_bridge_400, convert_toolref_blocks, diagnose,
+                            is_candidate_rejection)
 from .thinking_guard import (
     CountTokensUnsupportedStore,
     ThinkingStripStore,
@@ -209,6 +210,225 @@ log = logging.getLogger(__name__)
 access_log = logging.getLogger("model_proxy.access")
 access_log.setLevel(logging.INFO)
 access_log.propagate = False
+
+# File setup is deliberately separate; importing this module performs no I/O.
+attempt_log = logging.getLogger("model_proxy.attempt")
+attempt_log.setLevel(logging.INFO)
+attempt_log.propagate = False
+
+
+class _AttemptObservation:
+    """One request's detached, already-sanitized accounting slot."""
+
+    def __init__(self):
+        self._slot = None
+        self._pending = None
+
+    @staticmethod
+    def _sid(value):
+        try:
+            if not isinstance(value, str) or not value:
+                return "unknown"
+            return urllib.parse.quote(value, safe="")
+        except Exception:
+            return "unknown"
+
+    @staticmethod
+    def _emit(event):
+        try:
+            attempt_log.info(" ".join(f"{key}={value}" for key, value in event.items()))
+        except Exception:
+            pass
+
+    def freeze(self):
+        self._pending, self._slot = self._slot, None
+
+    def flush(self):
+        event, self._pending = self._pending, None
+        if event is not None:
+            self._emit(event)
+
+    def select(self, acc, supply, skipped, candidate_idx, probe):
+        selected = supply is not None
+        skip = ",".join(self._sid(sid) + ":" + reason for sid, reason in skipped
+                        if reason in ("tried", "unknown", "cooling")) or "-"
+        self._emit({"event": "select", "round": acc["attempts"] + int(selected),
+                    "candidate_idx": candidate_idx,
+                    "chosen": self._sid(supply.get("id", "")) if selected else "none",
+                    "selection": "probe" if probe else "scan", "skip": skip})
+
+    def begin(self, acc, sid, candidate_idx):
+        self._slot = {"event": "attempt", "round": acc["attempts"],
+                      "candidate_idx": candidate_idx, "sid": self._sid(sid),
+                      "called": 0, "stage": "prepare_fail", "outcome": "unknown",
+                      "convert": 0, "http_status": 0, "disp": "unknown"}
+        self._stream_round = None
+
+    def called(self, converted):
+        if self._slot is not None:
+            self._slot.update(called=1, convert=int(bool(converted)),
+                              stage="call_error", outcome="unknown")
+
+    def response(self, status):
+        if self._slot is not None and self._slot["called"]:
+            if type(status) is int and 100 <= status <= 599:
+                self._slot.update(stage="returned", http_status=status, outcome="unknown")
+
+    def failure(self, kind):
+        if self._slot is not None:
+            if not self._slot["called"]:
+                self._slot.update(stage="prepare_fail", outcome="prepare_error")
+            elif kind == "network":
+                self._slot.update(stage="returned", outcome="fail_net")
+            elif kind == "bridge":
+                self._slot.update(stage="call_error", outcome="call_error")
+            else:
+                self._slot.update(stage="returned", outcome="unknown")
+
+    def disposition(self, value):
+        if self._slot is not None and value in ("rotate", "passthrough", "local_500", "reissue", "commit"):
+            self._slot["disp"] = value
+
+    def outcome(self, value):
+        if self._slot is not None and value in ("ok", "fail_http", "fail_net", "fail_body",
+                                                "fail_stream", "client_disconnect", "truncated",
+                                                "prepare_error", "call_error", "unknown"):
+            self._slot["outcome"] = value
+
+    def http_failure(self, is_ide, status, body, request):
+        slot = self._slot
+        if slot is None or not slot["called"]:
+            return
+        slot["outcome"] = "fail_http"
+        if not is_ide or status != 400:
+            return
+        reason = classify_bridge_400(status, body)
+        slot["go_stage"] = "go_bridge"
+        slot["go_reason"] = reason
+        if reason != "unknown":
+            slot["stage"] = "bridge_local_reject"
+        if not isinstance(request, dict):
+            return
+        result = diagnose(request)
+        reasons = {"system_non_text", "role_invalid", "tool_shape", "name_duplicate_registered",
+                   "choice_excluded", "addition_def_invalid", "missing_definition", "pairing_mismatch",
+                   "pending_unclosed", "format_unsupported", "unknown_block"}
+        block_types = {"text", "thinking", "image", "document", "tool_use", "tool_result",
+                       "tool_reference", "tool_addition", "tool_removal", "tool_choice", "system", "unknown"}
+        slot["py_stage"] = "python_gate"
+        slot["py_reason"] = result.reason if result.reason in reasons else "unknown"
+        if type(result.msg) is int and result.msg >= 0:
+            slot["msg"] = result.msg
+        if type(result.blk) is int and result.blk >= 0:
+            slot["blk"] = result.blk
+        if result.block_type is not None:
+            slot["block_type"] = result.block_type if result.block_type in block_types else "unknown"
+
+    def buffered_commit(self, acc, body=None, protocol="", raw=None):
+        if self._slot is None:
+            return
+        self._slot["disp"] = "commit"
+        writeback = acc.get("client_writeback")
+        body_error = (isinstance(body, dict)
+                      and (body.get("type") == "error" or isinstance(body.get("error"), dict)))
+        successful = (isinstance(body, dict) and protocol == "anthropic"
+                      and isinstance(raw, bytes) and toolref_buffered_success(raw))
+        if writeback == "client_disconnect":
+            self._slot["outcome"] = "client_disconnect"
+        elif body_error:
+            self._slot["outcome"] = "fail_body"
+        elif successful and writeback == "ok":
+            self._slot["outcome"] = "ok"
+        elif writeback == "short_write":
+            self._slot["outcome"] = "unknown"
+
+    def local_translation_failure(self, acc):
+        slot = self._slot
+        if slot is None:
+            return
+        slot["disp"] = "local_500" if acc.get("status") == 500 else "unknown"
+        slot["outcome"] = ("client_disconnect" if acc.get("client_writeback") == "client_disconnect"
+                           else "fail_body")
+
+    def translated_failure(self, acc, response):
+        slot = self._slot
+        if slot is None or not isinstance(response, dict) or response.get("status") != "failed":
+            return
+        writeback = acc.get("client_writeback")
+        if writeback == "client_disconnect":
+            slot["outcome"] = "client_disconnect"
+        elif writeback != "short_write":
+            slot["outcome"] = "fail_body"
+
+    def stream_enter(self, acc):
+        slot = self._slot
+        if slot is not None and slot["round"] == acc.get("attempts"):
+            self._stream_round = slot["round"]
+
+    def stream_result(self, acc):
+        slot = self._slot
+        if slot is None or slot.get("outcome") in ("fail_body", "fail_stream", "client_disconnect"):
+            return
+        if (getattr(self, "_stream_round", None) != slot["round"]
+                or slot["round"] != acc.get("attempts")):
+            return
+        slot["stage"] = "stream_end"
+        committed = acc.get("response_committed")
+        integrity = acc.get("stream_integrity")
+        terminal = acc.get("terminal_status")
+        if committed in (0, 1):
+            slot["response_committed"] = committed
+        if integrity in ("valid", "invalid", "observer_error", "client_disconnect"):
+            slot["stream_integrity"] = integrity
+        if terminal in ("open", "completed", "failed", "incomplete"):
+            slot["terminal_status"] = terminal
+        if committed == 1:
+            slot["disp"] = "commit"
+        if integrity == "client_disconnect" or acc.get("client_writeback") == "client_disconnect":
+            slot["outcome"] = "client_disconnect"
+        elif integrity in ("invalid", "observer_error") or terminal in ("failed", "open", "incomplete"):
+            slot["outcome"] = "fail_stream"
+        elif (integrity == "valid" and terminal == "completed"
+              and acc.get("client_writeback") != "short_write"):
+            slot["outcome"] = "ok"
+        else:
+            slot["outcome"] = "unknown"
+        if acc.get("_body_error_cooldown_attempt") == (slot["round"], acc.get("supply")):
+            slot["outcome"] = "fail_body"
+
+    def finish(self, acc):
+        self.stream_result(acc)
+        last_outcome = self._slot.get("outcome") if self._slot is not None else None
+        self.flush()
+        self.freeze()
+        self.flush()
+        status = acc.get("status")
+        integrity, terminal = acc.get("stream_integrity"), acc.get("terminal_status")
+        if integrity == "client_disconnect" or acc.get("client_writeback") == "client_disconnect":
+            final = "client_disconnect"
+        elif acc.get("client_writeback") == "short_write":
+            final = "failed"
+        elif last_outcome == "fail_body":
+            final = "failed"
+        elif terminal in ("failed", "open", "incomplete") or integrity in ("invalid", "observer_error"):
+            final = "failed"
+        elif terminal == "completed" and integrity == "valid":
+            final = "completed"
+        elif type(status) is int and status > 0:
+            final = "http_response"
+        else:
+            final = "unknown"
+        self._emit({"event": "final", "round": acc.get("attempts", 0),
+                    "status": status if type(status) is int else 0, "final": final})
+
+
+def _attempt_call(handler, method, *args):
+    try:
+        observer = getattr(handler, "_attempt_observation", None)
+        if observer is not None:
+            getattr(observer, method)(*args)
+    except Exception:
+        pass
 
 
 def init_logging(log_path: Path, *, trim: bool = True) -> None:
@@ -1874,14 +2094,20 @@ def select_supply_list(route: dict, tier: str) -> list | None:
 
 
 def select_supply(supplies: list, supply_map: dict, cooldown: "CooldownStore",
-                  tried_set: set) -> dict | None:
+                  tried_set: set, *, skipped=None) -> dict | None:
     """从 supplies 列表有序取第一个未冷却且未试过的 supply。"""
     for sid in supplies:
         if sid in tried_set:
+            if skipped is not None:
+                skipped.append((sid, "tried"))
             continue
         if sid not in supply_map:
+            if skipped is not None:
+                skipped.append((sid, "unknown"))
             continue
         if cooldown.is_cooling(sid):
+            if skipped is not None:
+                skipped.append((sid, "cooling"))
             continue
         return supply_map[sid]
     return None
@@ -2350,6 +2576,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         ACCESS 记录。_dispatch_control 路径不设 self._acc，故不经过此包装，也不产生
         ACCESS 记录（见 _write_* 里的 hasattr 守卫）。
         """
+        self._attempt_observation = None
         self._acc = {
             "status": 0, "source": "", "operation": "", "route": "", "tier": "",
             "supply": "", "provider": "", "target_protocol": "", "conversion_kind": "",
@@ -2440,6 +2667,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     # Do not expose ledger data or adapter exception details.
                     log.warning("usage_totals.record failed; statistics not confirmed on disk")
+            _attempt_call(self, "finish", a)
 
     # ------------------------------------------------------------------
     # 转发编排（阶段1：纯透传路由 + cooldown + failover）
@@ -2618,6 +2846,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         self._write_buffered_response(status, [], error_body_for_source("anthropic", status, msg))
 
     def _forward(self, method: str):
+        self._attempt_observation = None
         cs: ConfigStore = self.server.config_store
         cd: CooldownStore = self.server.cooldown_store
         pref_store: SyntaxPreferenceStore = self.server.pref_store
@@ -2866,6 +3095,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 f"{trail},{old}→{nxt}" if trail else f"{old}→{nxt}")
             log.warning("budget_retry: supply=%s budget %s→%s (%d/%d)",
                         sid, old, nxt, _budget_retries, budget_cfg["max_retries"])
+            _attempt_call(self, "outcome", "truncated")
+            _attempt_call(self, "disposition", "reissue")
             return True
 
         # 6. route 候选外层循环（§3 选项B：pin route/其tier全挂时，按 session_hash
@@ -2901,6 +3132,13 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
             route_exhausted = False
 
             while True:
+                try:
+                    if self._attempt_observation is None:
+                        self._attempt_observation = _AttemptObservation()
+                except Exception:
+                    pass
+                _attempt_call(self, "freeze")
+                _attempt_skipped = []
                 _toolref_probe = False
                 if _toolref_pending is not None:
                     _pending_route, _pending_id = _toolref_pending
@@ -2911,9 +3149,11 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         supply = supply_map[_pending_id]
                         _toolref_probe = True
                     else:
-                        supply = select_supply(supplies_list, supply_map, cd, tried_set)
+                        supply = select_supply(supplies_list, supply_map, cd, tried_set, skipped=_attempt_skipped)
                 else:
-                    supply = select_supply(supplies_list, supply_map, cd, tried_set)
+                    supply = select_supply(supplies_list, supply_map, cd, tried_set, skipped=_attempt_skipped)
+                _attempt_call(self, "flush")
+                _attempt_call(self, "select", self._acc, supply, _attempt_skipped, candidate_idx, _toolref_probe)
                 if supply is None:
                     log.warning("all supplies failed or cooling: route=%s tier=%s",
                                 route.get("id"), tier)
@@ -2923,6 +3163,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                 supply_id = supply.get("id", "")
                 self._acc["supply"] = supply_id
                 self._acc["attempts"] += 1
+                _attempt_call(self, "begin", self._acc, supply_id, candidate_idx)
                 # 处理模块选择：未知 protocol 在加载/写盘层已拒；热重载吞异常后
                 # 这里再校验一次，避免把拼错的 protocol 当 legacy 发出去。
                 try:
@@ -3156,8 +3397,11 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     try:
                         _cred_path, _lib_path = ide_provider.resolve_paths(supply)
                         _cred = ide_provider.read_credential(_cred_path)
-                        resp = ide_provider.start_request(
-                            _lib_path, _cred, send_body)
+                        _attempt_ide_start = ide_provider.start_request
+                        _attempt_lib, _attempt_cred, _attempt_body = _lib_path, _cred, send_body
+                        _attempt_call(self, "called", _toolref_converted)
+                        resp = _attempt_ide_start(
+                            _attempt_lib, _attempt_cred, _attempt_body)
                     except ide_provider.UpstreamError as e:
                         # 上游非 2xx：转成 HTTPError，复用它下方的冷却/failover 处理。
                         # 否则 IDE 供给排在第 2 位时，模型不可用会把客户端卡死在 500。
@@ -3166,16 +3410,19 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             {}, io.BytesIO(e.body.encode("utf-8")))
                     except (ide_provider.CredentialError,
                             ide_provider.BridgeError) as e:
+                        _attempt_call(self, "failure", "bridge")
                         # 凭据/桥问题不是上游故障：快速失败，不冷却也不 failover
                         # （failover 会静默换模型，掩盖凭据过期这类配置问题）。
                         log.error("catpaw-ide failed: supply=%s err=%s", supply_id, e)
                         self._acc["final_error"] = f"catpaw_ide: {e}"
                         self._write_buffered_response(
                             500, [], error_body_for_source(source, 500, str(e)))
+                        _attempt_call(self, "disposition", "local_500")
                         return
                     if _ide_upstream_error is None:
                         resp_status = resp.status
                         resp_headers = resp.getheaders()
+                        _attempt_call(self, "response", resp_status)
                 else:
                     # appkey 直取 / appkey_file 每请求读取；失败出站前 500、不进
                     # cooldown（配置问题非上游问题，同 detect_target 失败先例）
@@ -3207,12 +3454,23 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         raise _ide_upstream_error
                     # IDE 已在上面拿到 resp；legacy 走 urllib（缺省30min,对齐 API_TIMEOUT_MS）
                     if req is not None:
-                        resp = urllib.request.urlopen(req, timeout=cs.get_upstream_timeout())
+                        _attempt_urlopen = urllib.request.urlopen
+                        _attempt_request = req
+                        _attempt_timeout = cs.get_upstream_timeout()
+                        _attempt_call(self, "called", 0)
+                        resp = _attempt_urlopen(_attempt_request, timeout=_attempt_timeout)
                         resp_status = resp.status
+                        _attempt_call(self, "response", resp_status)
                 except urllib.error.HTTPError as e:
                     resp_status = e.code
+                    _attempt_call(self, "failure", "http")
+                    _attempt_call(self, "response", resp_status)
                     resp_headers = list(e.headers.items())
                     resp_body = e.read()
+                    _attempt_call(self, "http_failure", _ide_upstream_error is not None,
+                                  resp_status, resp_body,
+                                  body_json if source == "anthropic" and target == "anthropic"
+                                  and mode == PASSTHROUGH else None)
 
 
                     _log_cfg_getter = getattr(cs, "get_log_upstream_error_body", None)
@@ -3231,6 +3489,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._acc["thinking_strip"] = 1
                         log.warning("thinking_strip_retry: supply=%s learned, stripping and retrying once",
                                     supply_id)
+                        _attempt_call(self, "disposition", "reissue")
                         continue  # 重进 while：select_supply 复选同 supply，D 点命中刚 learn 的偏好自动剥离重发
 
                     # Responses strict:false 被上游拒绝（400 提及 strict/additionalProperties）
@@ -3245,6 +3504,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         _tool_strict_retried = True
                         log.warning("tool_strict_retry: supply=%s learned strict=true, retrying once",
                                     supply_id)
+                        _attempt_call(self, "disposition", "reissue")
                         continue  # 重进 while：出站转换读取 store，strict:true 重发
 
                     # reasoning 语法自适应重试（仅一次，不 rotate/cooldown supply，
@@ -3260,6 +3520,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         if next_variant:
                             pref_store.learn(target_model, next_variant)
                             _reasoning_retried = True
+                            _attempt_call(self, "disposition", "reissue")
                             continue  # 重新走 while 循环：select_supply 会再次选中同一 supply，
                                       # 重新算 reasoning_wire 时 select_variant 命中刚学到的偏好，
                                       # 自动改对语法后重发
@@ -3278,6 +3539,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             self._acc["toolref_retry"] = 1
                             log.info("toolref_retry: supply=%s count=%d", supply_id, _count)
                             e.close()
+                            _attempt_call(self, "disposition", "reissue")
                             continue
 
                     # 上游非 2xx 的正文同样过 body_error_rules：允许把
@@ -3297,6 +3559,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._acc["body_error"] = _be_code
                         cd.cooldown(supply_id, _be_secs, _be_code)
                         tried_set.add(supply_id)
+                        _attempt_call(self, "disposition", "rotate")
                         continue
 
                     secs = resolve_cooldown_seconds(resp_status, cs)
@@ -3308,6 +3571,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             (supply_id, f"http_{resp_status}"))
                         cd.cooldown(supply_id, secs, f"http_{resp_status}")
                         tried_set.add(supply_id)
+                        _attempt_call(self, "disposition", "rotate")
                         continue
                     # 未命中策略 → 透传 + 告警 + 累计 unconfigured_hits
                     log.warning("unconfigured upstream status: supply=%s status=%s (not in cooldown_rules, passing through)",
@@ -3320,8 +3584,10 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             source, resp_status,
                             f"upstream error {resp_status}: {upstream_msg}"))
                     self._acc["final_error"] = f"upstream_error {resp_status} {upstream_msg}"
+                    _attempt_call(self, "disposition", "passthrough")
                     return
                 except (urllib.error.URLError, OSError) as e:
+                    _attempt_call(self, "failure", "network")
                     secs = resolve_cooldown_seconds("URLError", cs)
                     if failover == "on" and secs is not None:
                         log.warning("cooldown+failover(net): supply=%s err=%s secs=%s",
@@ -3331,6 +3597,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             (supply_id, f"net_error:{e}"))
                         cd.cooldown(supply_id, secs, f"net_error:{e}")
                         tried_set.add(supply_id)
+                        _attempt_call(self, "disposition", "rotate")
                         continue
                     # 未配 URLError 策略 → 透传 502 + 告警
                     log.warning("unconfigured net error: supply=%s err=%s (URLError not in cooldown_rules, passing through)",
@@ -3339,6 +3606,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     self._write_buffered_response(
                         502, [], error_body_for_source(source, 502, f"upstream error: {e}"))
                     self._acc["final_error"] = f"upstream net error: {e}"
+                    _attempt_call(self, "disposition", "passthrough")
                     return
 
                 is_stream = isinstance(body_json, dict) and body_json.get("stream") is True
@@ -3351,9 +3619,12 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     self._acc["client_writeback"] = ""
                     self._acc["_toolref_capture_writeback"] = bool(_toolref_probe and _toolref_converted)
                     self._acc["_toolref_short_write"] = False
+                    _attempt_call(self, "stream_enter", self._acc)
                     _sniff_hit = self._write_streaming_response(
                         resp_status, list(resp.getheaders()), resp, source, sniff=_sniff)
+                    _attempt_call(self, "stream_result", self._acc)
                     if _sniff_hit:
+                        _attempt_call(self, "outcome", "fail_body")
                         # 冷却已由 writer 内的 _apply_body_error_cooldown 完成
                         # （attempt 级幂等）。此处只决定是否换供给。
                         _secs = resolve_cooldown_seconds(_sniff_hit, cs)
@@ -3363,6 +3634,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             self._acc["failover"] = 1
                             self._acc["attempt_errors"].append((supply_id, _sniff_hit))
                             tried_set.add(supply_id)
+                            _attempt_call(self, "outcome", "fail_body")
+                            _attempt_call(self, "disposition", "rotate")
                             continue
                         # 未配冷却策略 → 无法自动换路，按原有 200 语义如实回报。
                         self._acc["final_error"] = f"body_error {_sniff_hit} (no cooldown rule)"
@@ -3409,6 +3682,8 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             cd.cooldown(supply_id, _be_secs, _be_code)
                             tried_set.add(supply_id)
                             resp.close()   # 复核轻4：continue 前 close（对标 budget_retry）
+                            _attempt_call(self, "outcome", "fail_body")
+                            _attempt_call(self, "disposition", "rotate")
                             continue
                         # 命中但 cooldown_rules 未配该 code → _record_unconfigured +
                         # 原样写回 resp_body（复核中3：真 fail-open，不走
@@ -3423,12 +3698,19 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._write_buffered_response(
                             resp_status, list(resp.getheaders()), resp_body)
                         resp.close()
+                        _attempt_call(self, "outcome", "fail_body")
+                        _attempt_call(self, "disposition", "passthrough")
                         return
                     if _maybe_budget_retry(resp_body, target, supply_id):
                         resp.close()
+                        _attempt_call(self, "outcome", "truncated")
+                        _attempt_call(self, "disposition", "reissue")
                         continue
+                    _attempt_body = None
                     try:
                         _pj = json.loads(resp_body) or {}
+                        if isinstance(_pj, dict):
+                            _attempt_body = _pj
                         _pu = _pj.get("usage") or {}
                         # Anthropic 的 input_tokens 不含缓存，须合并 cache_* 才是真实
                         # 输入量；responses/chat 的 input_tokens/prompt_tokens 已是总量。
@@ -3453,6 +3735,7 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     self._acc["client_writeback"] = ""
                     self._write_buffered_response(
                         resp_status, list(resp.getheaders()), resp_body)
+                    _attempt_call(self, "buffered_commit", self._acc, _attempt_body, target, resp_body)
                     if (_toolref_probe and _toolref_converted and resp_status == 200
                             and self._acc.get("client_writeback") == "ok"
                             and toolref_buffered_success(resp_body)):
@@ -3466,7 +3749,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     # chat 响应 → Anthropic
                     if is_stream:
                         adapter = pt.OpenAIToAnthropicStreamAdapter(fwd_ctx, target_model or "")
+                        _attempt_call(self, "stream_enter", self._acc)
                         self._write_translated_stream(resp, adapter)
+                        _attempt_call(self, "stream_result", self._acc)
                         (self._acc["usage_in"], self._acc["usage_out"], _) = adapter.usage_tuple()
                         # ⑤ 可选 stop_reason（final_stop_reason 已经 map_finish_reason
                         # 映射，"length"→"max_tokens"）
@@ -3491,12 +3776,14 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             self._write_buffered_response(
                                 e.http_status, [], error_body_for_source(
                                     source, e.http_status, f"proxy translate failed: {e}"))
+                            _attempt_call(self, "local_translation_failure", self._acc)
                             return
                         except Exception as e:
                             log.error("ANTHROPIC_TO_CHAT response translate failed: %s", e)
                             self._write_buffered_response(
                                 500, [], error_body_for_source(
                                     source, 500, f"proxy translate failed: {e}"))
+                            _attempt_call(self, "local_translation_failure", self._acc)
                             return
                         _u = anthropic_resp.get("usage") or {}
                         self._acc["usage_in"] = _u.get("input_tokens") or 0
@@ -3505,13 +3792,16 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._write_buffered_response(
                             200, [("Content-Type", "application/json")],
                             json.dumps(anthropic_resp, ensure_ascii=False).encode("utf-8"))
+                        _attempt_call(self, "buffered_commit", self._acc)
                     return
 
                 if mode == ANTHROPIC_TO_RESPONSES:
                     # responses 响应 → Anthropic
                     if is_stream:
                         adapter = pt.ResponsesToAnthropicStreamAdapter(fwd_ctx, target_model or "")
+                        _attempt_call(self, "stream_enter", self._acc)
                         self._write_translated_stream_from_responses(resp, adapter)
+                        _attempt_call(self, "stream_result", self._acc)
                         (self._acc["usage_in"], self._acc["usage_out"], _) = adapter.usage_tuple()
                         # 观测补齐：与 chat/r2a 流式分支对齐，读取 adapter 推断的
                         # Anthropic 域 stop_reason（completed 才有值，失败留空）。
@@ -3539,12 +3829,14 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                                 self._write_buffered_response(
                                     e.http_status, [], error_body_for_source(
                                         source, e.http_status, f"proxy translate failed: {e}"))
+                                _attempt_call(self, "local_translation_failure", self._acc)
                                 return
                             except Exception as e:
                                 log.error("ANTHROPIC_TO_RESPONSES response translate failed: %s", e)
                                 self._write_buffered_response(
                                     500, [], error_body_for_source(
                                         source, 500, f"proxy translate failed: {e}"))
+                                _attempt_call(self, "local_translation_failure", self._acc)
                                 return
                             _u = anthropic_resp.get("usage") or {}
                             self._acc["usage_in"] = _u.get("input_tokens") or 0
@@ -3553,6 +3845,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             self._write_buffered_response(
                                 200, [("Content-Type", "application/json")],
                                 json.dumps(anthropic_resp, ensure_ascii=False).encode("utf-8"))
+                            _attempt_call(self, "buffered_commit", self._acc)
+                            if body_error_code is not None:
+                                _attempt_call(self, "outcome", "fail_body")
                             # 非流式成功也补终态观测，避免 usage 有值但 terminal 字段全空。
                             try:
                                 self._record_stream_terminal(pt.map_anthropic_terminal(
@@ -3571,7 +3866,9 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     adapter = pt.AnthropicToResponsesStreamAdapter(
                         model=target_model or "",
                         ctx={"tools": _tools_echo, "reasoning_effort": _r_effort})
+                    _attempt_call(self, "stream_enter", self._acc)
                     self._write_responses_stream(resp, adapter)
+                    _attempt_call(self, "stream_result", self._acc)
                     (self._acc["usage_in"], self._acc["usage_out"], _) = adapter.usage_tuple()
                     # ⑤ 可选 stop_reason（anthropic 原生值）；adapter 无「正文是否产出」
                     # 状态，流式截断检测此处不做（仅非流式生效）
@@ -3598,12 +3895,14 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                             self._write_buffered_response(
                                 e.http_status, [], error_body_for_source(
                                     source, e.http_status, f"proxy translate failed: {e}"))
+                            _attempt_call(self, "local_translation_failure", self._acc)
                             return
                         except Exception as e:
                             log.error("RESPONSES_TO_ANTHROPIC response translate failed: %s", e)
                             self._write_buffered_response(
                                 500, [], error_body_for_source(
                                     source, 500, f"proxy translate failed: {e}"))
+                            _attempt_call(self, "local_translation_failure", self._acc)
                             return
                         _u = responses_resp.get("usage") or {}
                         self._acc["usage_in"] = _u.get("input_tokens") or 0
@@ -3612,6 +3911,10 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._write_buffered_response(
                             200, [("Content-Type", "application/json")],
                             json.dumps(responses_resp, ensure_ascii=False).encode("utf-8"))
+                        _attempt_call(self, "buffered_commit", self._acc)
+                        _attempt_call(self, "translated_failure", self._acc, responses_resp)
+                        if body_error_code is not None:
+                            _attempt_call(self, "outcome", "fail_body")
                     finally:
                         self._apply_body_error_cooldown(body_error_code)
                 return

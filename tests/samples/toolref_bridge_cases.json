@@ -1,0 +1,3758 @@
+[
+  {
+    "id": "system_null",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": null
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": null
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "system_missing",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "system_text",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "synthetic system"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "synthetic system"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "system_deferred_text",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "tool_removal",
+              "tool_name": "fake_tool"
+            },
+            {
+              "type": "text",
+              "text": "synthetic system"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "tool_removal",
+              "tool_name": "fake_tool"
+            },
+            {
+              "type": "text",
+              "text": "synthetic system"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "top_system_null",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": null
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": null
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "top_system_blocks",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "synthetic system"
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "synthetic system"
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "system_bad_text",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": 7
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "system_non_text",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "系统指令仅支持文本"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": 7
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "系统指令仅支持文本"
+    }
+  },
+  {
+    "id": "system_message_bad_text",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": 7
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "system_non_text",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "系统指令仅支持文本"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": 7
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "系统指令仅支持文本"
+    }
+  },
+  {
+    "id": "excluded_duplicates",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "excluded_invalid_schema",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        },
+        {
+          "name": "other"
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "tool_shape",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 需要函数工具名称与 input_schema"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        },
+        {
+          "name": "other"
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 需要函数工具名称与 input_schema"
+    }
+  },
+  {
+    "id": "addition_only",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "fake_tool",
+                  "input_schema": {}
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "fake_tool",
+                  "input_schema": {}
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "addition_ignored_nameless",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "input_schema": null
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "input_schema": null
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "addition_ignored_same_name",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "fake_tool"
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "fake_tool"
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "addition_invalid_new",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "new_tool"
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "addition_def_invalid",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 需要函数工具名称与 input_schema"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_addition",
+              "tool": {
+                "type": "tool_definition",
+                "definition": {
+                  "name": "new_tool"
+                }
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 需要函数工具名称与 input_schema"
+    }
+  },
+  {
+    "id": "empty_format",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {}
+      }
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {}
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "nonobject_format",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": 12
+      }
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": 12
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "text_format",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {
+          "type": "text"
+        }
+      }
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {
+          "type": "text"
+        }
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "unsupported_format",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {
+          "type": "json_schema"
+        }
+      }
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "format_unsupported",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 没有已验证的结构化输出参数"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "output_config": {
+        "format": {
+          "type": "json_schema"
+        }
+      }
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "CatPaw IDE 没有已验证的结构化输出参数"
+    }
+  },
+  {
+    "id": "unmatched_result",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "wrong-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "pairing_mismatch",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具结果缺少匹配调用"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "wrong-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具结果缺少匹配调用"
+    }
+  },
+  {
+    "id": "pending_unclosed",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            },
+            {
+              "type": "tool_use",
+              "id": "other-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "pending_unclosed",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            },
+            {
+              "type": "tool_use",
+              "id": "other-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具调用缺少结果"
+    }
+  },
+  {
+    "id": "post_ref_unknown",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                },
+                {
+                  "type": "redacted_thinking",
+                  "data": "fake"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "unknown_block",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                },
+                {
+                  "type": "redacted_thinking",
+                  "data": "fake"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    }
+  },
+  {
+    "id": "missing_definition",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "missing_definition",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "choice_excludes_a",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "other"
+      }
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "choice_excluded",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "other",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "other"
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "invalid_tool_call",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": null
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "pairing_mismatch",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具调用格式无效"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": null
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具调用格式无效"
+    }
+  },
+  {
+    "id": "duplicate_call_id",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "pairing_mismatch",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具调用格式无效"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具调用格式无效"
+    }
+  },
+  {
+    "id": "alias_mapping_conflict",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "mcp_tool_catboss_fake_tool",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "unknown_block",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具名称映射冲突"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "mcp_tool_catboss_fake_tool",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具名称映射冲突"
+    }
+  },
+  {
+    "id": "registered_duplicate",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "name_duplicate_registered",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具名称重复"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "工具名称重复"
+    }
+  },
+  {
+    "id": "choice_nonobject",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tool_choice": "synthetic"
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tool_choice": "synthetic"
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "invalid_role_deferred_only",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": [
+            {
+              "type": "tool_removal"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": [
+            {
+              "type": "tool_removal"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "invalid_role_empty_with_deferred",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": []
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_removal"
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 1,
+    "expected_py_reason": null,
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": []
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_removal"
+            },
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  },
+  {
+    "id": "invalid_role_empty_without_deferred",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": []
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "role_invalid",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "消息角色无效"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "invalid",
+          "content": []
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_control": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "消息角色无效"
+    }
+  },
+  {
+    "id": "excluded_canonical_literal",
+    "request": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "mcp_tool_catboss_fake_tool",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "tool_reference",
+                  "tool_name": "mcp_tool_catboss_fake_tool",
+                  "extra": 1
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "eligible_count": 0,
+    "expected_py_reason": "choice_excluded",
+    "expected_original": {
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "message": "不支持的消息内容类型"
+    },
+    "text_control": {
+      "model": "gpt-6.2-sol",
+      "max_tokens": 64,
+      "stream": false,
+      "tools": [
+        {
+          "name": "fake_tool",
+          "input_schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "mcp_tool_catboss_fake_tool",
+          "input_schema": {}
+        }
+      ],
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "fake-id",
+              "name": "fake_search",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "fake-id",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello"
+                },
+                {
+                  "type": "text",
+                  "text": "[tool_reference] {\"type\": \"tool_reference\", \"tool_name\": \"mcp_tool_catboss_fake_tool\", \"extra\": 1}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "toolref-fixture-required-fake-tool-v1"
+        }
+      ],
+      "tool_choice": {
+        "type": "tool",
+        "name": "fake_tool"
+      }
+    },
+    "expected_control": {
+      "status": 200,
+      "error_type": null,
+      "message": null
+    }
+  }
+]
