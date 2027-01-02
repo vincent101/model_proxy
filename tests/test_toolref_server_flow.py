@@ -3,7 +3,9 @@ import copy
 import io
 import json
 import logging
+import os
 import re
+import tempfile
 import unittest
 import urllib.error
 from contextlib import ExitStack
@@ -30,11 +32,17 @@ def response_good(reason='end_turn'):
     return base._FakeResp(result)
 
 
+class _FlowCooldown(base._FakeCooldown):
+    def cooldown(self, sid, secs, reason='', status_summary=''):
+        super().cooldown(sid, secs, reason)
+
+
 class ToolRefFlowTests(unittest.TestCase):
     def handler(self, supplies=None, body=None, cooldown_rules=None):
         supplies = supplies or [ide()]
-        ns, cd = base._make_server(supplies, [s['id'] for s in supplies],
-                                   cooldown_rules=cooldown_rules or [{"errorcode":[400], "cooldown_seconds":60}])
+        ns, _ = base._make_server(supplies, [s['id'] for s in supplies],
+                                  cooldown_rules=cooldown_rules or [{"errorcode":[400], "cooldown_seconds":60}])
+        cd = ns.cooldown_store = _FlowCooldown()
         ns.toolref_store = ToolRefConvertStore()
         h = base._make_handler(ns, fixture() if body is None else body)
         h._write_buffered_response = ModelProxyHandler._write_buffered_response.__get__(h)
@@ -62,6 +70,240 @@ class ToolRefFlowTests(unittest.TestCase):
             for p in patches: stack.enter_context(p)
             h._forward('POST')
         return seen
+
+    def test_cooldown_summary_comes_from_final_ide_400_after_probe(self):
+        h, ns, _ = self.handler([ide(), base._supply('fallback')])
+        cd = ns.cooldown_store = server.CooldownStore()
+        later = json.dumps({'type': 'error', 'error': {
+            'type': 'invalid_request_error', 'message': '消息角色无效',
+            'details': 'SENTINEL_SECRET\n\x1b[31m'}}, ensure_ascii=False)
+        self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR),
+                           catpaw_ide.UpstreamError(400, later)],
+                       legacy=lambda req, timeout: response_good())
+        self.assertEqual(json.loads(h.wfile.getvalue())['content'][0]['text'], '正常回复')
+        snap = cd.snapshot()['ide1']
+        self.assertEqual(snap['reason'], 'http_400')
+        self.assertEqual(snap.get('status_summary'), '消息角色无效')
+        self.assertNotIn('SENTINEL_SECRET', json.dumps(snap, ensure_ascii=False))
+        self.assertFalse(ns.toolref_store.snapshot('ide1'))
+
+    def test_ide_400_strict_bridge_json_parsed_once_per_response(self):
+        from core import toolref_guard
+        raw = ERROR.encode('utf-8')
+        real_loads = json.loads
+        for mode in ('ide_passthrough', 'ide_responses', 'legacy'):
+            with self.subTest(mode=mode):
+                supply = base._supply('ide1') if mode == 'legacy' else ide()
+                body = ({'model': 'claude-opus', 'input': 'hi', 'stream': False}
+                        if mode == 'ide_responses' else base._anth_client_body())
+                h, ns, _ = self.handler([supply, base._supply('fallback')], body=body)
+                if mode == 'ide_responses':
+                    h.path = '/v1/responses'
+                cd = ns.cooldown_store = server.CooldownStore()
+                strict_parses = []
+                def loads(data, *args, **kwargs):
+                    if data == raw and kwargs.get('object_pairs_hook') is toolref_guard._unique_object:
+                        strict_parses.append(data)
+                    return real_loads(data, *args, **kwargs)
+                if mode == 'legacy':
+                    replies = iter([urllib.error.HTTPError('http://fake', 400, 'bad', {}, io.BytesIO(raw)),
+                                    response_good()])
+                    def legacy(req, timeout):
+                        value = next(replies)
+                        if isinstance(value, BaseException):
+                            raise value
+                        return value
+                    queue = []
+                else:
+                    queue = [catpaw_ide.UpstreamError(400, ERROR)]
+                    legacy = lambda req, timeout: response_good()
+                with patch.object(toolref_guard.json, 'loads', side_effect=loads):
+                    self.run_queue(h, queue, legacy=legacy)
+                self.assertEqual((h._acc['status'], h._acc['attempts'], h._acc['failover']), (200, 2, 1))
+                snap = cd.snapshot()['ide1']
+                self.assertEqual(snap['reason'], 'http_400')
+                self.assertEqual(snap.get('status_summary'),
+                                 '不支持的消息内容类型' if mode == 'ide_passthrough' else None)
+                self.assertEqual(len(strict_parses), 0 if mode == 'legacy' else 1)
+
+    def test_observer_failure_or_absence_does_not_affect_ide_cooldown_summary(self):
+        for mode in ('missing', 'raises'):
+            with self.subTest(mode=mode):
+                h, ns, _ = self.handler([ide(), base._supply('fallback')],
+                                        body=base._anth_client_body())
+                cd = ns.cooldown_store = server.CooldownStore()
+                if mode == 'missing':
+                    observer_patch = patch.object(server, '_AttemptObservation', side_effect=RuntimeError('synthetic'))
+                else:
+                    observer_patch = patch.object(server._AttemptObservation, 'http_failure',
+                                                  side_effect=RuntimeError('synthetic'))
+                with observer_patch:
+                    self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR)],
+                                   legacy=lambda req, timeout: response_good())
+                self.assertEqual((h._acc['status'], h._acc['attempts'], h._acc['failover']), (200, 2, 1))
+                self.assertEqual(cd.snapshot()['ide1']['reason'], 'http_400')
+                self.assertEqual(cd.snapshot()['ide1'].get('status_summary'), '不支持的消息内容类型')
+
+    def test_cooldown_summary_only_for_exact_ide_rejections(self):
+        valid = json.loads(ERROR)
+        cases = [
+            ('ide', 400, ERROR, '不支持的消息内容类型'),
+            ('legacy', 400, ERROR, None),
+            ('ide', 502, ERROR, None),
+            ('ide', 400, json.dumps({'error': {'type': 'api_error', 'message': '不支持的消息内容类型'}}, ensure_ascii=False), None),
+            ('ide', 400, json.dumps({'error': {'type': 'invalid_request_error', 'message': '不支持的消息内容类型\nSENTINEL\x1b'}} , ensure_ascii=False), None),
+            ('ide', 400, json.dumps({'error': {'type': 'invalid_request_error', 'message': 'SENTINEL' * 10000}}, ensure_ascii=False), None),
+            ('ide', 400, '{', None),
+            ('ide', 400, '{"error":{"type":"invalid_request_error","message":"不支持的消息内容类型","message":"SENTINEL"}}', None),
+            ('ide', 400, json.dumps(dict(valid, title='SENTINEL\n\x1b', credential='SENTINEL'), ensure_ascii=False), '不支持的消息内容类型'),
+        ]
+        for kind, status, body, expected in cases:
+            with self.subTest(kind=kind, status=status, expected=expected, length=len(body)):
+                supply = ide() if kind == 'ide' else base._supply('ide1')
+                h, ns, _ = self.handler([supply, base._supply('fallback')],
+                                        body=base._anth_client_body(),
+                                        cooldown_rules=[{'errorcode': [status], 'cooldown_seconds': 60}])
+                cd = ns.cooldown_store = server.CooldownStore()
+                if kind == 'ide':
+                    self.run_queue(h, [catpaw_ide.UpstreamError(status, body)],
+                                   legacy=lambda req, timeout: response_good())
+                else:
+                    queue = iter([urllib.error.HTTPError('http://fake', status, 'bad', {}, io.BytesIO(body.encode())),
+                                  response_good()])
+                    def upstream(req, timeout):
+                        value = next(queue)
+                        if isinstance(value, BaseException):
+                            raise value
+                        return value
+                    self.run_queue(h, [], legacy=upstream)
+                self.assertEqual(h._acc['status'], 200)
+                snap = cd.snapshot()['ide1']
+                self.assertEqual(snap['reason'], f'http_{status}')
+                self.assertEqual(snap.get('status_summary'), expected)
+                self.assertNotIn('SENTINEL', json.dumps(snap, ensure_ascii=False))
+                self.assertNotIn('\\x1b', str(snap))
+
+    def test_responses_to_ide_400_cools_without_status_summary(self):
+        h, ns, _ = self.handler([ide(), base._supply('fallback')],
+                                body={'model': 'claude-opus', 'input': 'hi', 'stream': False})
+        h.path = '/v1/responses'
+        cd = ns.cooldown_store = server.CooldownStore()
+        sent = []
+        def legacy(req, timeout):
+            sent.append(json.loads(req.data))
+            return response_good()
+        seen = self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR)], legacy=legacy)
+        self.assertEqual((h._acc['status'], h._acc['attempts'], h._acc['failover']), (200, 2, 1))
+        self.assertEqual(h._acc['supply'], 'fallback')
+        self.assertEqual((len(seen), len(sent)), (1, 1))
+        self.assertEqual(json.loads(h.wfile.getvalue())['status'], 'completed')
+        snapshot = cd.snapshot()
+        self.assertEqual(set(snapshot), {'ide1'})
+        self.assertEqual(snapshot['ide1']['reason'], 'http_400')
+        self.assertGreater(snapshot['ide1']['remain'], 58)
+        self.assertLessEqual(snapshot['ide1']['remain'], 60)
+        self.assertNotIn('status_summary', snapshot['ide1'])
+
+    def test_all_exact_bridge_rejections_produce_safe_display_summaries(self):
+        messages = (
+            'CatPaw IDE 没有已验证的结构化输出参数',
+            '当前账号目录中没有该模型，请刷新模型列表',
+            'CatPaw IDE 需要函数工具名称与 input_schema',
+            '工具名称重复', '工具名称映射冲突', '指定工具不存在',
+            '消息内容必须是字符串或数组', '消息角色无效',
+            '文件文字总计超过 500000 字符', '不支持的消息内容类型',
+            '工具调用格式无效', '工具结果缺少匹配调用', '工具调用缺少结果',
+            '消息不能为空', '请求不是有效 JSON', '系统指令仅支持文本',
+            '系统指令格式无效', '缺少 messages',
+        )
+        for message in messages:
+            with self.subTest(message=message):
+                h, ns, _ = self.handler([ide(), base._supply('fallback')], body=base._anth_client_body())
+                cd = ns.cooldown_store = server.CooldownStore()
+                body = json.dumps({'type': 'error', 'error': {'type': 'invalid_request_error',
+                                                               'message': message}}, ensure_ascii=False)
+                self.run_queue(h, [catpaw_ide.UpstreamError(400, body)],
+                               legacy=lambda req, timeout: response_good())
+                snap = cd.snapshot()['ide1']
+                self.assertEqual((h._acc['status'], snap['reason'], snap.get('status_summary')),
+                                 (200, 'http_400', message))
+
+    def test_safe_message_exception_only_falls_back_to_code(self):
+        h, ns, _ = self.handler([ide(), base._supply('fallback')], body=base._anth_client_body())
+        cd = ns.cooldown_store = server.CooldownStore()
+        with patch.object(server, 'bridge_400_safe_message', side_effect=RuntimeError('synthetic')):
+            self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR)],
+                           legacy=lambda req, timeout: response_good())
+        self.assertEqual(h._acc['status'], 200)
+        self.assertEqual(cd.snapshot()['ide1']['reason'], 'http_400')
+        self.assertNotIn('status_summary', cd.snapshot()['ide1'])
+
+    def test_actual_cooldown_snapshot_renders_compact_status(self):
+        from core.cli._format_ops import _format_status_from_json
+        h, ns, _ = self.handler(body=base._anth_client_body())
+        cd = ns.cooldown_store = server.CooldownStore()
+        self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR)])
+        snapshot = cd.snapshot()
+        cfg = {'supplies': [{'id': 'ide1'}],
+               'routes': [{'id': 'openai1', 'tiers': {'opus': ['ide1']}},
+                          {'id': 'openai2', 'tiers': {'opus': ['ide1']}}],
+               'strategies': [{'client_token': 'cc', 'route_id': 'openai1'}]}
+        with tempfile.TemporaryDirectory() as td:
+            config = os.path.join(td, 'config.json')
+            with open(config, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+            lines = _format_status_from_json({'cooldown': snapshot}, config, os.path.join(td, 'totals'))
+        row = lines[lines.index('cooldown (剩余秒):') + 1]
+        self.assertRegex(row, r'^  ide1\s+\d+s  ← openai1-opus, openai2-opus \(http_400: 不支持的消息内容类型\)$')
+
+    def test_status_formatter_ignores_sentinel_in_snapshot_summary(self):
+        from core.cli._format_ops import _format_status_from_json
+        cfg = {'supplies': [{'id': 'ide1'}], 'routes': [], 'strategies': []}
+        data = {'cooldown': {'ide1': {'remain': 4, 'reason': 'http_400',
+                                      'status_summary': 'SENTINEL\n\x1b[31m'}}}
+        with tempfile.TemporaryDirectory() as td:
+            config = os.path.join(td, 'config.json')
+            with open(config, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+            lines = _format_status_from_json(data, config, os.path.join(td, 'totals'))
+        section = '\n'.join(lines[lines.index('cooldown (剩余秒):'):])
+        self.assertIn('(http_400)', section)
+        self.assertNotIn('SENTINEL', section)
+        self.assertNotIn('\x1b', section)
+
+    def test_summary_is_replaced_cleared_and_expires_with_cooldown(self):
+        h, ns, _ = self.handler(body=base._anth_client_body())
+        cd = ns.cooldown_store = server.CooldownStore()
+        with patch('core.server.time.time', return_value=1000):
+            self.run_queue(h, [catpaw_ide.UpstreamError(400, ERROR)])
+            self.assertEqual(cd.snapshot()['ide1'].get('status_summary'), '不支持的消息内容类型')
+            cd.cooldown('ide1', 30, 'http_429')
+            self.assertEqual(cd.snapshot()['ide1']['reason'], 'http_429')
+            self.assertNotIn('status_summary', cd.snapshot()['ide1'])
+            cd.cooldown('ide1', 30)
+            self.assertEqual(cd.snapshot()['ide1']['reason'], 'http_429')
+            self.assertNotIn('status_summary', cd.snapshot()['ide1'])
+            cd.clear_all()
+            self.assertEqual(cd.snapshot(), {})
+        h2, _, _ = self.handler(body=base._anth_client_body())
+        h2.server.cooldown_store = cd
+        with patch('core.server.time.time', return_value=1100):
+            self.run_queue(h2, [catpaw_ide.UpstreamError(400, ERROR)])
+            self.assertEqual(cd.snapshot()['ide1'].get('status_summary'), '不支持的消息内容类型')
+        with patch('core.server.time.time', return_value=1160):
+            self.assertEqual(cd.snapshot(), {})
+            cd.cooldown('ide1', 30, 'http_503')
+            self.assertEqual(cd.snapshot()['ide1']['reason'], 'http_503')
+            self.assertNotIn('status_summary', cd.snapshot()['ide1'])
+
+    def test_success_and_successful_toolref_retry_do_not_cool(self):
+        for queue in ([response_good()], [catpaw_ide.UpstreamError(400, ERROR), response_good()]):
+            with self.subTest(attempts=len(queue)):
+                h, ns, _ = self.handler()
+                cd = ns.cooldown_store = server.CooldownStore()
+                self.run_queue(h, queue)
+                self.assertEqual(h._acc['status'], 200)
+                self.assertEqual(cd.snapshot(), {})
 
     def test_retry_learn_then_only_same_supply_proactive_conversion(self):
         body = fixture(); before = copy.deepcopy(body)
@@ -323,8 +565,9 @@ class AttemptObservationTests(unittest.TestCase):
     """Offline contract checks: real routing/writeback, synthetic I/O only."""
 
     def handler(self, supplies, body=None, *, rules=None, failover='on'):
-        ns, cd = base._make_server(supplies, [s['id'] for s in supplies],
-                                   body_rules=[], cooldown_rules=rules, failover=failover)
+        ns, _ = base._make_server(supplies, [s['id'] for s in supplies],
+                                  body_rules=[], cooldown_rules=rules, failover=failover)
+        cd = ns.cooldown_store = _FlowCooldown()
         ns.toolref_store = ToolRefConvertStore()
         h = base._make_handler(ns, fixture() if body is None else body)
         h._write_buffered_response = ModelProxyHandler._write_buffered_response.__get__(h)
@@ -593,6 +836,23 @@ class AttemptObservationTests(unittest.TestCase):
                 self.assertNotIn(secret, line)
             self.assertNotRegex(line, r'\b(?:usage_in|usage_out|input_tokens|output_tokens)=')
         self.assertNotIn('\n', attempt['sid'])
+
+    def test_bridge_400_safe_message_requires_unique_exact_structured_match(self):
+        from core import toolref_guard
+        safe_message = getattr(toolref_guard, 'bridge_400_safe_message', None)
+        self.assertTrue(callable(safe_message), 'missing bridge 400 safe message helper')
+        known = ERROR.encode('utf-8')
+        duplicate = ('{"error":{"type":"invalid_request_error",'
+                     '"message":"不支持的消息内容类型","message":"SENTINEL"}}').encode('utf-8')
+        unknown = json.dumps({'error': {'type': 'invalid_request_error',
+                                        'message': 'SENTINEL\n\x1b'}}, ensure_ascii=False).encode('utf-8')
+        wrong_type = json.dumps({'error': {'type': 'api_error',
+                                           'message': '不支持的消息内容类型'}}, ensure_ascii=False).encode('utf-8')
+        self.assertEqual(safe_message(400, known), '不支持的消息内容类型')
+        for status, body in ((502, known), (400, duplicate), (400, unknown),
+                             (400, wrong_type), (400, b'{')):
+            with self.subTest(status=status, body=body):
+                self.assertEqual(safe_message(status, body), '')
 
     def test_bridge_400_mapping_requires_exact_type_and_status(self):
         from core import toolref_guard

@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.cli._format_ops import (
     DEGRADED_FAIL_PCT,
     DEGRADED_MIN_REQUESTS,
+    StatusReferenceConflict,
     _format_active_sessions,
     _format_status_from_json,
     _supply_refs,
@@ -362,6 +363,45 @@ class TestStatusFormatFromJson(unittest.TestCase):
             self.assertIn("s1", joined)
             self.assertIn("45s", joined)
             self.assertIn("http_429", joined)
+
+    def test_cooldown_compact_references_and_safe_summary(self):
+        cfg = {
+            "supplies": [{"id": "s1"}],
+            "routes": [{"id": "openai1", "tiers": {"opus": ["s1", "s1"]}},
+                       {"id": "openai2", "tiers": {"opus": ["s1"]}}],
+            "strategies": [{"client_token": token, "route_id": rid}
+                           for rid, tokens in (("openai1", ("cc", "cdx", "openwrt")),
+                                               ("openai2", ("cc", "cdx")))
+                           for token in tokens],
+        }
+        data = {"supplies": cfg["supplies"], "routes": cfg["routes"],
+                "strategies": cfg["strategies"], "cooldown": {
+                    "s1": {"remain": 45, "reason": "http_400",
+                           "status_summary": "不支持的消息内容类型"}}}
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = self._make_config(td, cfg)
+            lines = _format_status_from_json(data, cfg_path, self._make_totals(td))
+        section = lines[lines.index("cooldown (剩余秒):") + 1:]
+        self.assertEqual(section, ["  s1                       45s  ← openai1-opus, openai2-opus (http_400: 不支持的消息内容类型)"])
+        self.assertNotIn("cc", "\n".join(section))
+        self.assertIn("openai1(cc,cdx,openwrt) opus", _supply_refs(cfg)["s1"])
+
+    def test_cooldown_old_snapshots_and_missing_reason(self):
+        cfg = {"supplies": [{"id": "s1"}, {"id": "s2"}, {"id": "s3"}],
+               "routes": [{"id": "r", "tiers": {"opus": ["s1", "s2"]}}],
+               "strategies": []}
+        data = {"supplies": cfg["supplies"], "routes": [], "strategies": [],
+                "cooldown": {"s1": {"remain": 4, "reason": "http_429"},
+                             "s2": 5, "s3": {"remain": 6, "status_summary": "不支持的消息内容类型"}}}
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = self._make_config(td, cfg)
+            lines = _format_status_from_json(data, cfg_path, self._make_totals(td))
+        section = lines[lines.index("cooldown (剩余秒):") + 1:]
+        self.assertEqual(section, [
+            "  s1                       4s  ← r-opus (http_429)",
+            "  s2                       5s  ← r-opus",
+            "  s3                       6s  ← 未被引用",
+        ])
 
     def test_config_count_row(self):
         """config 合并行：计数 + mtime 一行，位于 health 行之前（原尾部单行上移）。"""
@@ -1300,6 +1340,35 @@ class TestStatusFormatWithSessions(unittest.TestCase):
             "supplies": [{"id": "s1"}], "routes": [], "strategies": [],
             "cooldown": {}, "default_cooldown_seconds": 60,
         }
+
+    def test_claudian_title_overrides_native_in_status(self):
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = self._make_config(td)
+            totals_path = self._make_totals(td)
+            log_path = self._make_log(td, [self._make_access_line(ts=datetime.now(), session=sid)])
+            registry = self._make_registry(td, [{"sessionId": sid, "name": "native-name"}])
+            title_dir = Path(td) / "titles"
+            title_dir.mkdir()
+            (title_dir / "conv-1.meta.json").write_text(json.dumps({
+                "title": "项目标题", "updatedAt": 1, "sessionId": sid,
+            }, indent=2, ensure_ascii=False), encoding="utf-8")
+            with patch("core.claudian_titles.DEFAULT_CLAUDIAN_SESSIONS_DIR", title_dir):
+                lines = _format_status_from_json(self._status_data(), cfg_path, totals_path, log_path,
+                                                 sessions_dir=registry)
+        self.assertTrue(any(line.startswith("  项目标题 · b6ceb46d ") for line in lines))
+        self.assertNotIn("native-name", "\n".join(lines))
+
+    def test_visible_selected_title_is_checked_not_overridden_native(self):
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        agg = TestFormatActiveSessions()._make_agg()
+        result = {"sessions": {sid: agg}, "truncated": False, "log_missing": False}
+        with self.assertRaises(StatusReferenceConflict):
+            _format_active_sessions(result, session_names={sid: "safe"},
+                                    session_titles={sid: "0"}, forbidden_reference_token="0")
+        lines = _format_active_sessions(result, session_names={sid: "0"},
+                                        session_titles={sid: "safe"}, forbidden_reference_token="0")
+        self.assertTrue(any("safe · b6ceb46d" in line for line in lines))
 
     def test_named_session_annotated(self):
         """注册表命中 → 行首 `name · uuid8`；段标题不再附加来源说明。"""

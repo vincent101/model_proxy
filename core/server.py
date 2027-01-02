@@ -40,7 +40,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 # 合并后的双向协议转换器（core 包内相对导入）
-from . import claudian_titles
 from . import session_identity
 from . import translate as pt
 from .providers import (CATPAW_CLI, CATPAW_IDE, LEGACY_HTTP,
@@ -49,8 +48,10 @@ from .providers import catpaw_cli as cli_provider
 from .providers import catpaw_ide as ide_provider
 from .providers import http_compat as _http_compat
 from .item_id_normalize import sanitize_responses_input_ids
-from .toolref_guard import (ToolRefConvertStore, buffered_success as toolref_buffered_success,
-                            classify_bridge_400, convert_toolref_blocks, diagnose,
+from .toolref_guard import (ToolRefConvertStore, bridge_400_reason_for_safe_message,
+                            bridge_400_safe_message,
+                            buffered_success as toolref_buffered_success,
+                            convert_toolref_blocks, diagnose,
                             is_candidate_rejection)
 from .thinking_guard import (
     CountTokensUnsupportedStore,
@@ -295,14 +296,14 @@ class _AttemptObservation:
                                                 "prepare_error", "call_error", "unknown"):
             self._slot["outcome"] = value
 
-    def http_failure(self, is_ide, status, body, request):
+    def http_failure(self, is_ide, status, safe_message, request):
         slot = self._slot
         if slot is None or not slot["called"]:
             return
         slot["outcome"] = "fail_http"
         if not is_ide or status != 400:
             return
-        reason = classify_bridge_400(status, body)
+        reason = bridge_400_reason_for_safe_message(safe_message)
         slot["go_stage"] = "go_bridge"
         slot["go_reason"] = reason
         if reason != "unknown":
@@ -1453,6 +1454,13 @@ class StreamHealthStore:
                 "threshold": self.threshold, "supplies": items}
 
 
+def _bridge_400_status_summary(status: int, body: bytes) -> str:
+    try:
+        return bridge_400_safe_message(status, body)
+    except Exception:
+        return ""
+
+
 class CooldownStore:
     """按 supply 记录冷却截止时间。
 
@@ -1463,6 +1471,7 @@ class CooldownStore:
     def __init__(self):
         self._until: dict[str, float] = {}   # supply_id -> cooldown_until(epoch 秒)
         self._reason: dict[str, str] = {}    # supply_id -> errorcode（当前冷却周期的触发原因）
+        self._status_summary: dict[str, str] = {}  # 仅 status 显示的固定安全摘要
         self._lock = threading.Lock()
 
     def is_cooling(self, supply_id: str) -> bool:
@@ -1472,26 +1481,33 @@ class CooldownStore:
             until = self._until.get(supply_id, 0.0)
             return now < until
 
-    def cooldown(self, supply_id: str, seconds: int, reason: str = "") -> None:
-        """将 supply 置入冷却：until = now + seconds。reason 为触发此冷却的 errorcode（如 "http_429"）。"""
+    def cooldown(self, supply_id: str, seconds: int, reason: str = "",
+                 status_summary: str = "") -> None:
+        """将 supply 置入冷却；摘要仅属于这次触发。"""
         until = time.time() + seconds
         with self._lock:
             self._until[supply_id] = until
             if reason:
                 self._reason[supply_id] = reason
+            if status_summary:
+                self._status_summary[supply_id] = status_summary
+            else:
+                self._status_summary.pop(supply_id, None)
 
     def clear_all(self) -> None:
         """清空所有 supply 的冷却（仅手动 reload 调用，mtime 自动 reload 绝不调用）。"""
         with self._lock:
             self._until.clear()
             self._reason.clear()
+            self._status_summary.clear()
 
     def snapshot(self) -> dict[str, dict[str, float | str]]:
-        """返回 supply_id -> {"remain": 剩余秒, "reason": errorcode}（仅含仍在冷却中的 supply）。"""
+        """返回有效冷却的 remain、reason 和可选的 status_summary。"""
         now = time.time()
         with self._lock:
             items = list(self._until.items())
             reasons = dict(self._reason)
+            summaries = dict(self._status_summary)
         result: dict[str, dict] = {}
         for supply_id, until in items:
             remaining = until - now
@@ -1500,6 +1516,8 @@ class CooldownStore:
                     "remain": round(remaining, 1),
                     "reason": reasons.get(supply_id, ""),
                 }
+                if summaries.get(supply_id):
+                    result[supply_id]["status_summary"] = summaries[supply_id]
         return result
 
 
@@ -3467,8 +3485,10 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                     _attempt_call(self, "response", resp_status)
                     resp_headers = list(e.headers.items())
                     resp_body = e.read()
+                    bridge_message = (_bridge_400_status_summary(resp_status, resp_body)
+                                      if _ide_upstream_error is not None and resp_status == 400 else "")
                     _attempt_call(self, "http_failure", _ide_upstream_error is not None,
-                                  resp_status, resp_body,
+                                  resp_status, bridge_message,
                                   body_json if source == "anthropic" and target == "anthropic"
                                   and mode == PASSTHROUGH else None)
 
@@ -3569,7 +3589,14 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
                         self._acc["failover"] = 1
                         self._acc["attempt_errors"].append(
                             (supply_id, f"http_{resp_status}"))
-                        cd.cooldown(supply_id, secs, f"http_{resp_status}")
+                        summary = (bridge_message
+                                   if (_ide_upstream_error is not None
+                                       and source == "anthropic" and target == "anthropic"
+                                       and mode == PASSTHROUGH) else "")
+                        if summary:
+                            cd.cooldown(supply_id, secs, f"http_{resp_status}", summary)
+                        else:
+                            cd.cooldown(supply_id, secs, f"http_{resp_status}")
                         tried_set.add(supply_id)
                         _attempt_call(self, "disposition", "rotate")
                         continue
@@ -3987,18 +4014,18 @@ class ModelProxyHandler(BaseHTTPRequestHandler):
         handler = COMMAND_HANDLERS[CMD_PREFIX]
         result = handler(ctx)
 
-        # 回执内嵌当前请求 session 的身份：把各行 "session <uuid8>" 升级为
-        # "session <name · uuid8>"（注册表命中 name 时），再补 claudian 会话标题
-        # 成 "session <name · uuid8>（<标题>）"（meta 命中标题时）。身份解析限定
-        # 在 server 层完成，commands.py 维持"只操作代理自身路由/观测状态"的命令层边界。
+        # 只替换命令层固定的首行身份位置；route、strategy 等用户内容保持原样。
+        # 外部会话文件仅在 server 层读取，不改变 commands.py 的边界。
         receipt_text = result.receipt_text
         if session_key:
-            identity = session_identity.format_session_identity(session_key)
-            title = claudian_titles.lookup_session_title(session_key)
-            display = f"{identity}（{title}）" if title else identity
+            display = session_identity.format_session_identity(session_key)
             short = session_key[:8]
             if display != short:
-                receipt_text = receipt_text.replace(f"session {short}", f"session {display}")
+                for prefix in ("当前 session ", "已把 session ", "已清除 session "):
+                    marker = f"{prefix}{short}"
+                    if receipt_text.startswith(marker):
+                        receipt_text = f"{prefix}{display}" + receipt_text[len(marker):]
+                        break
 
         # ACCESS route= 记「本次命令操作/查询后的生效 route」以便核对（§3.3）：
         # 切换成功后就是目标 route；reset 成功后重新算一次候选（写操作已完成，

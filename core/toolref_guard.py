@@ -65,19 +65,29 @@ _BRIDGE_400_REASONS = {
 }
 
 
-def classify_bridge_400(status: int, body: bytes) -> str:
-    """Classify only an exact, structured local bridge rejection."""
+def bridge_400_safe_message(status: int, body: bytes) -> str:
+    """Return only an exact, structured, allowlisted bridge message."""
     if status != 400 or not isinstance(body, bytes):
-        return 'unknown'
+        return ''
     try:
         payload = json.loads(body, object_pairs_hook=_unique_object)
         error = payload.get('error') if isinstance(payload, dict) else None
         if not isinstance(error, dict) or error.get('type') != 'invalid_request_error':
-            return 'unknown'
+            return ''
         message = error.get('message')
-        return _BRIDGE_400_REASONS.get(message, 'unknown') if isinstance(message, str) else 'unknown'
+        return message if isinstance(message, str) and message in _BRIDGE_400_REASONS else ''
     except (TypeError, ValueError, UnicodeError):
-        return 'unknown'
+        return ''
+
+
+def bridge_400_reason_for_safe_message(message: str) -> str:
+    """Map a previously checked bridge message to its diagnostic code."""
+    return _BRIDGE_400_REASONS.get(message, 'unknown')
+
+
+def classify_bridge_400(status: int, body: bytes) -> str:
+    """Classify only an exact, structured local bridge rejection."""
+    return bridge_400_reason_for_safe_message(bridge_400_safe_message(status, body))
 
 
 def _unique_object(pairs):

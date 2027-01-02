@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -163,6 +164,58 @@ class TestDisplayAndFormat(unittest.TestCase):
     def test_format_session_identity_miss_shows_uuid8_only(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(format_session_identity(SID, d), SID8)
+
+    def test_title_exact_only_and_native_unique_prefix_retained(self):
+        names = {SID: "native"}
+        titles = {SID: "full title", SID8: "short title"}
+        self.assertEqual(session_display_id(names, SID, titles), "full title · b6ceb46d")
+        self.assertEqual(session_display_id(names, SID8, titles), "native · b6ceb46d")
+        self.assertEqual(session_display_id({}, SID8, titles), SID8)
+        self.assertEqual(session_display_id({}, "b6ceb4", {"b6ceb4": "short title"}), "b6ceb4")
+
+    def test_claudian_requires_canonical_uuid_without_case_folding(self):
+        for sid in (SID[:12], SID.replace("-", ""), "x" * 36):
+            with self.subTest(sid=sid):
+                self.assertEqual(session_display_id({}, sid, {sid: "wrong"}), sid[:8])
+        uppercase = SID.upper()
+        self.assertEqual(session_display_id({}, uppercase, {uppercase: "title"}),
+                         "title · B6CEB46D")
+        self.assertEqual(session_display_id({}, uppercase, {SID: "wrong"}), "B6CEB46D")
+        self.assertEqual(session_display_id({SID[:12]: "native"}, SID[:12], {}),
+                         "native · b6ceb46d")
+
+    def test_invalid_title_falls_back_to_cleaned_native_or_short_id(self):
+        for title in ("", " \n\t\x1b", None):
+            with self.subTest(title=title):
+                self.assertEqual(session_display_id({SID: "native\nname"}, SID, {SID: title}),
+                                 "native name · b6ceb46d")
+                self.assertEqual(session_display_id({SID: "\n\x1b"}, SID, {SID: title}), SID8)
+
+    def test_missing_or_unreadable_title_metadata_falls_back(self):
+        from core import claudian_titles
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cc = root / "cc"
+            cc.mkdir()
+            _write_registry(cc, [_entry(SID, "native")])
+            titles = root / "titles"
+            titles.mkdir()
+            meta = titles / "conv-1.meta.json"
+            meta.write_text(json.dumps({"title": "title", "updatedAt": 1, "sessionId": SID}, indent=2))
+            with patch.object(claudian_titles, "DEFAULT_CLAUDIAN_SESSIONS_DIR", titles):
+                real_open = open
+                def unreadable(path, *args, **kwargs):
+                    if Path(path) == meta:
+                        raise PermissionError("unreadable")
+                    return real_open(path, *args, **kwargs)
+                with patch("builtins.open", side_effect=unreadable):
+                    self.assertEqual(format_session_identity(SID, cc, root / "missing-codex"),
+                                     "native · b6ceb46d")
+                with patch.object(Path, "glob", side_effect=PermissionError("unreadable")):
+                    self.assertEqual(claudian_titles.load_session_titles(), {})
+            with patch.object(claudian_titles, "DEFAULT_CLAUDIAN_SESSIONS_DIR", root / "missing"):
+                self.assertEqual(format_session_identity(SID, cc, root / "missing-codex"),
+                                 "native · b6ceb46d")
 
     def test_format_session_identity_empty_input_returns_none(self):
         self.assertIsNone(format_session_identity(None))

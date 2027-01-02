@@ -1,7 +1,7 @@
 """Session 身份只读解析（CC 注册表 + Codex rollout），把 UUID 翻成可读 name。
 
 status CLI（_format_ops.py）与代理 server 层（$route 回执）共用，展示形态
-`notevault-44 · b6ceb46d`。两个来源：
+`名称 · b6ceb46d`。Claudian 标题优先，缺失时回退以下原生名称：
 - Claude Code：`~/.claude/sessions/*.json`（pid 注册表，含 name，权威）
 - Codex：`~/.codex/sessions/<Y>/<M>/<D>/rollout-*.jsonl` 首行的 session_meta.payload
   （只带 session_id + cwd，名字由本模块派生）
@@ -16,14 +16,17 @@ status CLI（_format_ops.py）与代理 server 层（$route 回执）共用，�
 
 已知边界（可接受，不影响正确性）：
 - Codex 派生名可能碰撞：同 cwd + uuid8 后两位相同（约 1/256）时两个会话显示同名，
-  但 status 行首仍带完整 uuid8，可区分
+  但 status 行仍带 uuid8，可区分
 - _CODEX_MAX_SCAN 计的是 rollout 文件数而非会话数；子 agent 与父会话共享
   session_id，会额外消耗窗口。极端并发下活跃会话可能落到窗口外 → 退回纯 uuid8
 """
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
+
+from . import claudian_titles
 
 # 注册表默认位置。函数体内按调用时取值，测试可 patch 本属性注入临时目录。
 DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "sessions"
@@ -39,6 +42,8 @@ _CODEX_MAX_SCAN = 120              # rollout 是历史累积，按 mtime 只扫�
 # strptime 的 %d 可匹配空格补齐的日（"Aug  4"）；locale 非英文解析失败时
 # 回退 startedAt（epoch ms）。
 _PROC_START_FMT = "%a %b %d %H:%M:%S %Y"
+_UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                           r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _proc_start_key(data: dict) -> datetime | None:
@@ -111,13 +116,29 @@ def match_session_name(names: dict[str, str], session_id) -> str | None:
     return None
 
 
-def session_display_id(names: dict[str, str], session_id: str) -> str:
-    """status 行首 id 展示：`name · uuid8`（命中）/ `uuid8`（未命中）。
+def _single_line_name(value) -> str | None:
+    """把显示名收敛为单行，控制字符和空白均归一为空格。"""
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch if ch.isprintable() else " " for ch in value)
+    return " ".join(text.split()) or None
 
-    "(none)" 等 uuid 以外的占位串原样截断传递（长度 <8 不受损）。
-    """
+
+def select_session_name(names: dict[str, str], session_id,
+                        titles: dict[str, str] | None = None) -> str | None:
+    """完整 session key 精确匹配标题，否则沿用原生名称的匹配规则。"""
+    if isinstance(session_id, str) and _UUID_PATTERN.fullmatch(session_id) and titles:
+        title = _single_line_name(titles.get(session_id))
+        if title:
+            return title
+    return _single_line_name(match_session_name(names, session_id))
+
+
+def session_display_id(names: dict[str, str], session_id: str,
+                       titles: dict[str, str] | None = None) -> str:
+    """status 与回执统一显示 `name · sid8`；无名字仅显示 sid8。"""
     sid = session_id or ""
-    name = match_session_name(names, sid)
+    name = select_session_name(names, sid, titles)
     return f"{name} · {sid[:8]}" if name else sid[:8]
 
 
@@ -200,4 +221,5 @@ def format_session_identity(session_id, sessions_dir=None, codex_sessions_dir=No
     if not isinstance(session_id, str) or not session_id:
         return None
     return session_display_id(
-        load_merged_session_names(sessions_dir, codex_sessions_dir), session_id)
+        load_merged_session_names(sessions_dir, codex_sessions_dir), session_id,
+        claudian_titles.load_session_titles())

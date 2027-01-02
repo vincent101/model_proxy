@@ -67,16 +67,38 @@ class DiskConfigReferenceTests(unittest.TestCase):
                 baseline = _format_ops._format_status_from_json(data, str(config), paths['totals'])
             return rc, out.getvalue(), err.getvalue(), '\n'.join(baseline)
 
-    def test_visible_current_disk_route_id_equal_to_auth_token_fails_closed(self):
-        """引用标注只在 cooldown 段渲染 → 只有该路径需要 fail-closed。
+    def test_visible_cooldown_summary_equal_to_short_token_fails_closed(self):
+        from tests.test_windows_status_visible_identity import VisibleStatusIdentityTests
+        data = {'supplies': [{'id': 's1'}], 'routes': [], 'strategies': [],
+                'cooldown': {'s1': {'remain': 3, 'reason': 'http_400',
+                                    'status_summary': '消息角色无效'}}}
+        rc, out, err, baseline = VisibleStatusIdentityTests().run_status(token='消息角色无效', data=data)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, '')
+        self.assertIn('status_sensitive_conflict', err)
+        self.assertIn('(http_400: 消息角色无效)', baseline)
 
-        2026-11-22 起供给段不再显示「被谁引用」，所以 route_id 撞 token 只在
-        cooldown 行尾暴露；degraded 场景不再产生可见引用（改为断言不泄露）。
-        """
+    def test_long_token_terminal_guard_still_fails_closed(self):
+        token = 'synthetic-admin-token'
+        rc, out, err, baseline = self.run_status(token=token, route_id='r' + token, client='cc')
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, '')
+        self.assertIn('status_sensitive_conflict', err)
+        self.assertIn('r' + token + '-sonnet', baseline)
+
+    def test_compact_reference_equal_to_short_auth_token_fails_closed(self):
+        rc, out, err, baseline = self.run_status(token='r1-opus', route_id='r1',
+                                                 client='cc', tier='opus')
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, '')
+        self.assertIn('status_sensitive_conflict', err)
+        self.assertIn('r1-opus', baseline)
+
+    def test_visible_current_disk_route_id_equal_to_auth_token_fails_closed(self):
         for token, route_id, client, pool, expected in (
-                ('0', '0', 'cc', False, '0(cc) sonnet'),
-                ('a,b', 'a,b', 'other', False, 'a,b(other) sonnet'),
-                ('0', 0, 'cc', False, '0 sonnet')):
+                ('0', '0', 'cc', False, '0-sonnet'),
+                ('a,b', 'a,b', 'other', False, 'a,b-sonnet'),
+                ('0', 0, 'cc', False, '0-sonnet')):
             with self.subTest(token=token, route_id=route_id):
                 rc, out, err, baseline = self.run_status(token=token, route_id=route_id,
                     client=client, visible='cooldown', pool=pool)
@@ -101,7 +123,8 @@ class DiskConfigReferenceTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(out, '')
                 self.assertIn('status_sensitive_conflict', err)
-                self.assertIn(f'route1({token}) sonnet', baseline)
+                self.assertIn('route1-sonnet', baseline)
+                self.assertNotIn(f'route1({token})', baseline)
 
     def test_multiple_client_identities_guard_exact_one_without_masking_others(self):
         with tempfile.TemporaryDirectory(prefix='mp-ref-multiple-') as temp:
@@ -117,9 +140,9 @@ class DiskConfigReferenceTests(unittest.TestCase):
                                                      forbidden_reference_token='codex')
             allowed = _format_ops._format_status_from_json(data, str(config), str(root/'totals'),
                                                             forbidden_reference_token='cod')
-            self.assertIn('r1(cc,codex) sonnet', '\n'.join(allowed))
+            self.assertIn('r1-sonnet', '\n'.join(allowed))
             baseline = _format_ops._format_status_from_json(data, str(config), str(root/'totals'))
-            self.assertIn('r1(cc,codex) sonnet', '\n'.join(baseline))
+            self.assertIn('r1-sonnet', '\n'.join(baseline))
 
     def test_matching_other_route_not_shown_does_not_block_visible_route(self):
         with tempfile.TemporaryDirectory(prefix='mp-ref-other-route-') as temp:
@@ -133,8 +156,8 @@ class DiskConfigReferenceTests(unittest.TestCase):
             lines = _format_ops._format_status_from_json(data, str(config), str(root/'totals'),
                                                          forbidden_reference_token='0')
             output = '\n'.join(lines)
-            self.assertIn('r1(cc) sonnet', output)
-            self.assertNotIn('0 sonnet', output)
+            self.assertIn('r1-sonnet', output)
+            self.assertNotIn('0-sonnet', output)
 
     def test_unreferenced_matching_route_does_not_block_zero_counts(self):
         rc, out, err, _ = self.run_status(token='0', route_id='0', visible='none')
@@ -146,28 +169,28 @@ class DiskConfigReferenceTests(unittest.TestCase):
         rc, out, err, baseline = self.run_status(token='0', route_id='route0',
                                                  client='cc0', extras=True)
         self.assertEqual(rc, 0, err)
-        self.assertIn('route0(cc0) sonnet', out)
+        self.assertIn('route0-sonnet', out)
         self.assertIn('cooldown (剩余秒)', out)
-        self.assertIn('route0(cc0) sonnet', baseline)
+        self.assertIn('route0-sonnet', baseline)
 
     def test_disk_admin_is_not_substituted_for_real_authenticated_token(self):
         rc, out, err, _ = self.run_status(token='real-auth-token', route_id='0',
                                          client='cc', disk_admin='0')
         self.assertEqual(rc, 0, err)
-        self.assertIn('0(cc) sonnet', out)
+        self.assertIn('0-sonnet', out)
 
     def test_constant_tier_label_does_not_match_unrelated_admin_token(self):
         rc, out, err, _ = self.run_status(token='opus', route_id='route1',
                                          client='cc', tier='opus')
         self.assertEqual(rc, 0, err)
-        self.assertIn('route1(cc) opus', out)
+        self.assertIn('route1-opus', out)
 
     def test_missing_identity_placeholders_are_not_treated_as_real_tokens(self):
         rc, out, err, baseline = self.run_status(token='?', route_id=_MISSING,
                                                  client=_MISSING)
         self.assertEqual(rc, 0, err)
-        self.assertIn('?(?) sonnet', out)
-        self.assertIn('?(?) sonnet', baseline)
+        self.assertIn('?-sonnet', out)
+        self.assertIn('?-sonnet', baseline)
 
     def test_config_read_error_does_not_reveal_exact_token_path_component(self):
         with tempfile.TemporaryDirectory(prefix='mp-config-error-') as temp:

@@ -17,10 +17,12 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from core import claudian_titles
 from core.protocol_hints import PROTOCOL_HINT_WINDOW_DAYS
+from core.toolref_guard import _BRIDGE_400_REASONS
 from core.session_identity import (
     load_merged_session_names,
-    match_session_name,
+    select_session_name,
     session_display_id,
 )
 
@@ -734,13 +736,14 @@ def _format_supplies(cfg: dict, stats: dict[str, dict], *, cooldown: dict | None
 
 def _format_active_sessions(result: dict, cfg: dict | None = None,
                             session_names: dict[str, str] | None = None, *,
+                            session_titles: dict[str, str] | None = None,
                             forbidden_reference_token: str | None = None) -> list[str]:
     """渲染活跃 session 段（header + 每 session 一行 + FAIL err 续行）。
 
     行格式：`[name · ]sid8  state  n=N  fail=F  fo=K  HH:MM  [client, route]  tier/supply(pct%) ...`
     `fo=` 恒显示（含 0）：它是表格中的一列，缺值会让其后各列错位。
-    session_names 为本机会话记录派生的 {sessionId: name}（CC 注册表 + Codex rollout），命中时
-    行首附 name；id 列宽随内容动态放宽（≥8），命名行与未命名行各自对齐。
+    session_names 为 CC/Codex 原生名称映射，session_titles 为 Claudian 标题映射；
+    标题精确命中优先，id 列宽随内容动态放宽（≥8）。
     链路为窗口内 (tier, supply) 分布按次数降序；route 取窗口内主 route，
     与 client token 合并进同一个方括号；`last_status` 仅在非 200 时行尾输出。
     排序：FAIL → warn → ok，同档按最近请求时间倒序。
@@ -800,7 +803,7 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
 
     # 行首 id：名字命中时附 name（name · uuid8）；id 列宽随内容动态放宽（≥8）。
     names = session_names or {}
-    id_strs = [session_display_id(names, sid) for sid, _, _ in shown]
+    id_strs = [session_display_id(names, sid, session_titles) for sid, _, _ in shown]
     id_w = max([8] + [display_width(s) for s in id_strs])
 
     lines = [header]
@@ -834,7 +837,7 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
 
         if forbidden_reference_token is not None:
             display_sid = (sid or "")[:8]
-            display_name = match_session_name(names, sid)
+            display_name = select_session_name(names, sid, session_titles)
             if (display_sid == forbidden_reference_token or
                     display_name == forbidden_reference_token or
                     str(route_part) == forbidden_reference_token or
@@ -1060,8 +1063,8 @@ def _format_status_from_json(data: dict, config_path: str, totals_path: str,
 
     sessions_dir / codex_sessions_dir：会话身份来源目录，分别是 CC 注册表
     （默认 ~/.claude/sessions）与 Codex rollout（默认 ~/.codex/sessions）。CC 注册表
-    是权威名，Codex 侧按 rollout 首行派生 `<目录名>-<uuid8 后两位>` 补位。两者都
-    只在有 log_path 时扫描一次；显式参数供测试注入临时目录（不读真实 HOME）。
+    是原生权威名，Codex 侧按 rollout 首行派生 `<目录名>-<uuid8 后两位>` 补位。
+    Claudian 标题只对完整 key 精确匹配，且每次有活跃行时批量扫描一次。
 
     forbidden_reference_token：可选的本次管理 token。若实际显示的身份或
     读取失败时展示的路径组件与其相同，抛 StatusReferenceConflict；缺省不改变原展示。
@@ -1111,7 +1114,7 @@ def _format_status_from_json(data: dict, config_path: str, totals_path: str,
         config_text = f"config {n_supplies} supplies / {n_routes} routes / {n_strategies} strategies{mtime_part}"
     lines.append(config_text)
 
-    # supply 引用标注（cooldown 行尾标出被哪个 route.tier(strategy) 引用）
+    # 保留完整引用关系用于供给段及既有配置身份检查。
     if forbidden_reference_token is None:
         refs = _supply_refs(cfg)
     else:
@@ -1145,33 +1148,53 @@ def _format_status_from_json(data: dict, config_path: str, totals_path: str,
             log_path,
             rows=None if tail["log_missing"] else tail["rows"],
             seek_tail=tail["seek_tail"])
-        if forbidden_reference_token is None:
-            lines.extend(_format_active_sessions(sessions, cfg, session_names))
-        else:
-            lines.extend(_format_active_sessions(sessions, cfg, session_names,
-                                                forbidden_reference_token=forbidden_reference_token))
+        session_titles = (claudian_titles.load_session_titles()
+                          if sessions["sessions"] and not sessions["log_missing"] else {})
+        lines.extend(_format_active_sessions(
+            sessions, cfg, session_names, session_titles=session_titles,
+            forbidden_reference_token=forbidden_reference_token))
 
     # 2026-11-06：跨协议转换链路已系统性补齐（system/strict/encrypted
     # reasoning/工具/终态全实测），protocol conversions 专属展示段整体移除，
     # 不再把跨协议当作需要特别提示的特殊路径。
 
     if cooldown and not cooldown_unknown:
+        cooldown_refs: dict[str, list[str]] = {}
+        for route in cfg.get("routes", []):
+            rid = route.get("id", "?")
+            for tier in tier_names_of(route):
+                label = f"{rid}-{tier}"
+                for sid in route.get("tiers", {}).get(tier, []):
+                    if (forbidden_reference_token is not None and sid in cooldown
+                            and label == forbidden_reference_token):
+                        raise StatusReferenceConflict("visible cooldown reference conflicts with admin token")
+                    labels = cooldown_refs.setdefault(sid, [])
+                    if label not in labels:
+                        labels.append(label)
         lines.append("")
         lines.append("cooldown (剩余秒):")
         for sid, info in sorted(cooldown.items()):
             if isinstance(info, dict):
                 remain = info.get("remain", 0)
                 reason = info.get("reason", "")
+                summary = info.get("status_summary", "")
+                if (reason != "http_400" or not isinstance(summary, str)
+                        or summary not in _BRIDGE_400_REASONS):
+                    summary = ""
             else:
                 remain = info
                 reason = ""
+                summary = ""
             if (forbidden_reference_token is not None and str(sid) == forbidden_reference_token):
                 raise StatusReferenceConflict("visible supply identity conflicts with admin token")
             if (forbidden_reference_token is not None and not forbidden_reference_token.isdecimal()
                     and reason and str(reason) == forbidden_reference_token):
                 raise StatusReferenceConflict("visible cooldown reason conflicts with admin token")
-            ref = ",".join(refs.get(sid, [])) or "未被引用"
-            suffix = f" ({reason})" if reason else ""
+            if (forbidden_reference_token is not None and reason and summary
+                    and str(summary) == forbidden_reference_token):
+                raise StatusReferenceConflict("visible cooldown summary conflicts with admin token")
+            ref = ", ".join(cooldown_refs.get(sid, [])) or "未被引用"
+            suffix = f" ({reason}: {summary})" if reason and summary else f" ({reason})" if reason else ""
             lines.append(f"  {_pad(sid, 24)} {int(remain)}s  ← {ref}{suffix}")
 
     return lines

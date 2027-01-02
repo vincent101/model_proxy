@@ -841,11 +841,7 @@ class TestRouteReceiptSessionIdentity(unittest.TestCase):
 
 
 class TestRouteReceiptClaudianTitle(unittest.TestCase):
-    """$route 回执首行身份再补 claudian 会话标题（server 层统一替换）。
-
-    形态：注册表+标题双命中 → `session <name · uuid8>（<标题>）`；
-    仅标题命中 → `session <uuid8>（<标题>）`；双未命中 → uuid8 原样、无（。
-    """
+    """$route 回执优先使用 Claudian 标题，缺失时回退原生名称。"""
 
     def setUp(self):
         p = patch("core.server._mac_business_enabled", return_value=False)
@@ -855,6 +851,8 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
         sessions_dir = Path(self._sessions_td.name) / "sessions"
         sessions_dir.mkdir()
         self._sessions_dir = sessions_dir
+        self._titles_dir = Path(self._sessions_td.name) / "titles"
+        self._titles_dir.mkdir()
         self._identity_patcher = patch(
             "core.session_identity.DEFAULT_SESSIONS_DIR", sessions_dir)
         self._identity_patcher.start()
@@ -864,7 +862,7 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
         self._codex_identity_patcher.start()
         self.addCleanup(self._codex_identity_patcher.stop)
         self._claudian_patcher = patch(
-            "core.claudian_titles.DEFAULT_CLAUDIAN_SESSIONS_DIR", sessions_dir)
+            "core.claudian_titles.DEFAULT_CLAUDIAN_SESSIONS_DIR", self._titles_dir)
         self._claudian_patcher.start()
         self.addCleanup(self._identity_patcher.stop)
         self.addCleanup(self._claudian_patcher.stop)
@@ -903,7 +901,7 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
             "updatedAt": 1776649791897,
             "sessionId": sid,
         }
-        (self._sessions_dir / "conv-e2e.meta.json").write_text(
+        (self._titles_dir / "conv-e2e.meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _receipt_text(self, raw: bytes) -> str:
@@ -911,7 +909,7 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
         return resp["content"][0]["text"]
 
     def test_receipt_registry_and_title_both_hit(self):
-        """① 注册表+标题双命中 → `当前 session name · uuid8（标题） 生效 route:`。"""
+        """① 双命中时只展示 Claudian 标题与短 ID。"""
         with platform_tmp.TemporaryDirectory() as d:
             cfg_path = self._write_cfg(d)
             sidecar_path = Path(d) / "session_overrides.json"
@@ -921,11 +919,12 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
             self._write_claudian_meta(sid, "quant策略架构Agent")
             _, raw = _send(h, "$route", sid)
         text = self._receipt_text(raw)
-        self.assertIn("当前 session notevault-9 · b6ceb46d（quant策略架构Agent） 生效 route:", text)
+        self.assertIn("当前 session quant策略架构Agent · b6ceb46d 生效 route:", text)
+        self.assertNotIn("notevault-9", text)
         self.assertNotIn("session 身份:", text)
 
     def test_receipt_title_only_hit(self):
-        """② 仅标题命中 → `session uuid8（标题）`，无 `·`。"""
+        """② 仅标题命中时仍以名称在前展示。"""
         with platform_tmp.TemporaryDirectory() as d:
             cfg_path = self._write_cfg(d)
             sidecar_path = Path(d) / "session_overrides.json"
@@ -934,8 +933,384 @@ class TestRouteReceiptClaudianTitle(unittest.TestCase):
             self._write_claudian_meta(sid, "quant策略架构Agent")
             _, raw = _send(h, "$route", sid)
         text = self._receipt_text(raw)
-        self.assertIn("当前 session b6ceb46d（quant策略架构Agent） 生效 route:", text)
-        self.assertNotIn("·", text)
+        self.assertIn("当前 session quant策略架构Agent · b6ceb46d 生效 route:", text)
+        self.assertNotIn("b6ceb46d（quant策略架构Agent）", text)
+
+    def test_title_matches_status_and_renames_on_next_call(self):
+        from core.claudian_titles import load_session_titles
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        sid2 = "abcd1234-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg_path = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text("\n".join(
+                f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                f"tier=opus supply=s1 session={key}" for key in (sid, sid2)), encoding="utf-8")
+            h = _make_forward_handler(cfg_path, Path(d) / "sidecar.json")
+            self._write_session_registry(sid, "native-name")
+            for title, expected in (("旧标题", "旧标题 · b6ceb46d"),
+                                    ("新标题", "新标题 · b6ceb46d")):
+                self._write_claudian_meta(sid, title)
+                with patch("core.claudian_titles.load_session_titles", wraps=load_session_titles) as scan:
+                    lines = _format_status_from_json({}, str(cfg_path), str(Path(d) / "totals"), str(log_path))
+                    self.assertEqual(scan.call_count, 1)
+                with patch("core.claudian_titles.load_session_titles", wraps=load_session_titles) as scan:
+                    _, raw = _send(h, "$route", sid)
+                    self.assertEqual(scan.call_count, 1)
+                text = self._receipt_text(raw)
+                self.assertTrue(any(line.startswith("  " + expected + " ") for line in lines))
+                self.assertIn("当前 session " + expected + " 生效 route:", text)
+                self.assertNotIn("native-name", text)
+
+    def test_title_control_characters_are_one_line_and_fall_back_when_empty(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            self._write_session_registry(sid, "native-name")
+            self._write_claudian_meta(sid, "标题\n第二行\x1b[31m\t结束")
+            _, raw = _send(h, "$route", sid)
+            text = self._receipt_text(raw)
+            self.assertIn("当前 session 标题 第二行 [31m 结束 · b6ceb46d 生效 route:", text)
+            self.assertNotIn("\x1b", text)
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+            self.assertTrue(any(line.startswith("  标题 第二行 [31m 结束 · b6ceb46d ") for line in lines))
+            self.assertTrue(all("\x1b" not in line and "\n" not in line for line in lines))
+            self._write_claudian_meta(sid, "\n\t\x1b")
+            _, raw = _send(h, "$route", sid)
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+
+    def test_codex_native_fallback_matches_status_when_title_missing(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "01a1a4ab-6ed5-7a42-9512-3d90353b9b4a"
+        codex = Path(self._sessions_td.name) / "codex-sessions" / "2026" / "11" / "26"
+        codex.mkdir(parents=True)
+        (codex / "rollout-fixture.jsonl").write_text(json.dumps({
+            "type": "session_meta", "payload": {"session_id": sid, "cwd": "/synthetic/NoteVault"},
+        }) + "\n", encoding="utf-8")
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=codex route=claude "
+                                f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  notevault-ab · 01a1a4ab ") for line in lines))
+            self.assertIn("当前 session notevault-ab · 01a1a4ab 生效 route:", self._receipt_text(raw))
+
+    def test_windows_control_checks_selected_synthetic_title(self):
+        import io
+        from core.cli import windows_control as wc
+        from tests.test_windows_control_a_contract import CONFIG, RECORD, ROOT
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            paths = {"totals": str(Path(d) / "totals"), "log": str(log_path)}
+            control = wc.WindowsControl(ROOT, config_path=CONFIG, out=io.StringIO(), err=io.StringIO())
+            control.config_path = str(cfg)
+            self._write_session_registry(sid, "safe-native")
+            for token, title in (("0", "0"), ("synthetic-secret", "prefix synthetic-secret suffix")):
+                with self.subTest(token=token):
+                    self._write_claudian_meta(sid, title)
+                    with self.assertRaises(wc.WindowsControlError) as caught:
+                        control._display_status(RECORD, paths, ({}, token))
+                    self.assertEqual(caught.exception.code, "status_sensitive_conflict")
+            self._write_session_registry(sid, "0")
+            self._write_claudian_meta(sid, "safe-title")
+            lines = control._display_status(RECORD, paths, ({}, "0"))
+            self.assertTrue(any("safe-title · b6ceb46d" in line for line in lines))
+
+    def test_nested_provider_with_misleading_indentation_does_not_name_session(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        meta = ('{\n  "title": "wrong-title",\n  "sessionId": null,\n'
+                '  "other": {\n  "providerState": {\n    "providerSessionId": "' + sid + '"\n'
+                '  },\n  "sibling": null\n  },\n  "padding": "' + 'x' * 9000 + '"\n}')
+        self.assertIsNone(json.loads(meta)["sessionId"])
+        self.assertNotIn("providerState", json.loads(meta))
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            (self._titles_dir / "conv-e2e.meta.json").write_text(meta)
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+            self.assertNotIn("wrong-title", "\n".join(lines) + self._receipt_text(raw))
+
+    def test_large_provider_separator_error_falls_back_in_both_displays(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            for tail in ('  }\n  "sibling": true,\n', '  },\n}\n'):
+                with self.subTest(tail=tail):
+                    meta = ('{\n  "title": "wrong-title",\n  "sessionId": null,\n'
+                            '  "providerState": {\n    "providerSessionId": "' + sid + '"\n'
+                            + tail + 'x' * 9000)
+                    (self._titles_dir / "conv-e2e.meta.json").write_text(meta)
+                    lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+                    _, raw = _send(h, "$route", sid)
+                    self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+                    self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+                    self.assertNotIn("wrong-title", "\n".join(lines) + self._receipt_text(raw))
+
+    def test_large_prefix_ambiguous_title_falls_back_in_both_displays(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            meta = ('{\n  "title": "bad"junk,\n  "title": "wrong-title",\n'
+                    '  "sessionId": "' + sid + '",\n  "padding": "' + 'x' * 9000 + '"\n}')
+            (self._titles_dir / "conv-e2e.meta.json").write_text(meta)
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+            self.assertNotIn("wrong-title", "\n".join(lines) + self._receipt_text(raw))
+
+    def test_short_eof_missing_closing_brace_falls_back_in_both_displays(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        meta = f'{{\n  "sessionId": "{sid}",\n  "title": "wrong-title"\n'
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(meta)
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            (self._titles_dir / "conv-e2e.meta.json").write_text(meta, encoding="utf-8")
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+
+    def test_small_complete_json_with_trailing_comma_falls_back_in_both_displays(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        meta = f'{{\n  "sessionId": "{sid}",\n  "title": "wrong-title",\n}}'
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(meta)
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            (self._titles_dir / "conv-e2e.meta.json").write_text(meta, encoding="utf-8")
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+            self.assertNotIn("wrong-title", "\n".join(lines) + self._receipt_text(raw))
+
+    def test_large_json_provider_last_line_survives_truncated_closing_brace(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        meta = json.dumps({"title": "valid-title", "sessionId": None,
+                           "providerState": {"padding": "x" * 8037,
+                                             "providerSessionId": sid}}, indent=2)
+        self.assertEqual(json.loads(meta)["providerState"]["providerSessionId"], sid)
+        provider_line = f'    "providerSessionId": "{sid}"\n'
+        self.assertIn(provider_line, meta)
+        self.assertLessEqual(meta.index(provider_line) + len(provider_line), 8192)
+        self.assertGreater(len(meta.encode()), 8192)
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                           f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            (self._titles_dir / "conv-e2e.meta.json").write_text(meta, encoding="utf-8")
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertTrue(any(line.startswith("  valid-title · b6ceb46d ") for line in lines))
+            self.assertIn("当前 session valid-title · b6ceb46d 生效 route:", self._receipt_text(raw))
+
+    def test_truncated_claudian_key_does_not_label_status_or_receipt(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        truncated = sid[:12]
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                f"tier=opus supply=s1 session={truncated}", encoding="utf-8")
+            self._write_claudian_meta(truncated, "wrong-title")
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+            self.assertTrue(any(line.startswith("  b6ceb46d ") for line in lines))
+            self.assertNotIn("wrong-title", "\n".join(lines))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", truncated)
+            self.assertIn("当前 session b6ceb46d 生效 route:", self._receipt_text(raw))
+            self.assertNotIn("wrong-title", self._receipt_text(raw))
+
+    def test_invalid_title_tail_falls_back_in_status_and_receipt(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            self._write_claudian_meta(sid, "wrong-title")
+            meta = self._titles_dir / "conv-e2e.meta.json"
+            meta.write_text(meta.read_text().replace('"title": "wrong-title",',
+                                                     '"title": "wrong-title"junk,'))
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+            self.assertNotIn("wrong-title", "\n".join(lines))
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            _, raw = _send(h, "$route", sid)
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", self._receipt_text(raw))
+
+    def test_invalid_identity_tail_does_not_display_stale_title(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        provider = "807390ed-af49-4506-8275-50ce3812d071"
+        cases = (
+            ('"sessionId": "' + sid + '"', '"sessionId": "' + sid + '"junk'),
+            ('"providerSessionId": "' + provider + '"',
+             '"providerSessionId": "' + provider + '"junk'),
+        )
+        for field, (old, new) in enumerate(cases):
+            with self.subTest(field=field), platform_tmp.TemporaryDirectory() as d:
+                current = sid if field == 0 else provider
+                cfg = self._write_cfg(d)
+                log_path = Path(d) / "access.log"
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+                log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                    f"tier=opus supply=s1 session={current}", encoding="utf-8")
+                self._write_session_registry(current, "native-name")
+                meta = {"title": "wrong-title", "updatedAt": 1,
+                        "sessionId": sid if field == 0 else None,
+                        "providerState": None if field == 0 else {"providerSessionId": provider}}
+                path = self._titles_dir / "conv-e2e.meta.json"
+                source = json.dumps(meta, indent=2)
+                self.assertIn(old, source)
+                path.write_text(source.replace(old, new))
+                lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+                self.assertTrue(any(line.startswith("  native-name · " + current[:8] + " ") for line in lines))
+                h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+                _, raw = _send(h, "$route", current)
+                self.assertIn("当前 session native-name · " + current[:8] + " 生效 route:", self._receipt_text(raw))
+
+    def test_oversized_timestamp_skips_bad_title_on_status(self):
+        from core.cli._format_ops import _format_status_from_json
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            log_path = Path(d) / "access.log"
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S,000")
+            log_path.write_text(f"{ts} req_id=x ACCESS status=200 token=cc route=claude "
+                                f"tier=opus supply=s1 session={sid}", encoding="utf-8")
+            self._write_session_registry(sid, "native-name")
+            self._write_claudian_meta(sid, "wrong-title")
+            meta = self._titles_dir / "conv-e2e.meta.json"
+            meta.write_text(meta.read_text().replace('"updatedAt": 1776649791897',
+                                                     '"updatedAt": ' + '9' * 5000))
+            lines = _format_status_from_json({}, str(cfg), str(Path(d) / "totals"), str(log_path))
+            self.assertTrue(any(line.startswith("  native-name · b6ceb46d ") for line in lines))
+
+    def test_oversized_timestamp_switch_writes_once_and_sends_receipt(self):
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            h = _make_forward_handler(self._write_cfg(d), Path(d) / "sidecar.json")
+            self._write_session_registry(sid, "native-name")
+            self._write_claudian_meta(sid, "wrong-title")
+            meta = self._titles_dir / "conv-e2e.meta.json"
+            meta.write_text(meta.read_text().replace('"updatedAt": 1776649791897',
+                                                     '"updatedAt": ' + '9' * 5000))
+            with patch.object(h.server.sidecar_store, "apply_command",
+                              wraps=h.server.sidecar_store.apply_command) as apply:
+                acc, raw = _send(h, "$route nation", sid)
+            self.assertEqual(apply.call_count, 1)
+            self.assertEqual(acc["route"], "nation")
+            self.assertEqual(h.server.sidecar_store.get_overrides_for("cc"), {sid: "nation"})
+            self.assertIn('已把 session native-name · b6ceb46d 切到 route "nation"',
+                          self._receipt_text(raw))
+
+    def test_short_id_never_matches_claudian_even_for_exact_short_metadata_key(self):
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            h = _make_forward_handler(self._write_cfg(d), Path(d) / "sidecar.json")
+            self._write_session_registry(sid, "native-name")
+            self._write_claudian_meta(sid[:8], "短键标题")
+            _, raw = _send(h, "$route", sid[:8])
+            text = self._receipt_text(raw)
+            self.assertIn("当前 session native-name · b6ceb46d 生效 route:", text)
+            self.assertNotIn("短键标题", text)
+
+    def test_replacement_only_changes_identity_template_not_route_fields(self):
+        sid = "b6ceb46d-1a05-4604-b6a5-ce6fb1a99e8a"
+        with platform_tmp.TemporaryDirectory() as d:
+            cfg = self._write_cfg(d)
+            cfg_data = json.loads(cfg.read_text())
+            cfg_data["routes"].append({"id": "prefix-session b6ceb46d-extra", "tiers": {}})
+            cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+            h = _make_forward_handler(cfg, Path(d) / "sidecar.json")
+            self._write_claudian_meta(sid, "含 session b6ceb46d 的标题")
+            acc, raw = _send(h, "$route", sid)
+            text = self._receipt_text(raw)
+            self.assertIn("当前 session 含 session b6ceb46d 的标题 · b6ceb46d 生效 route:", text)
+            self.assertIn("prefix-session b6ceb46d-extra", text)
+            self.assertEqual(acc["route"], "claude")
+            self.assertEqual(acc["session"], sid)
+            acc, raw = _send(h, "$route prefix-session", sid)
+            text = self._receipt_text(raw)
+            self.assertIn('route "prefix-session" 不存在', text)
+            self.assertIn("prefix-session b6ceb46d-extra", text)
+            self.assertNotIn("含 session b6ceb46d 的标题", text)
+            self.assertEqual(acc["route"], "claude")
+            acc, raw = _send(h, "$route nation", sid)
+            self.assertIn("已把 session 含 session b6ceb46d 的标题 · b6ceb46d 切到 route \"nation\"", self._receipt_text(raw))
+            self.assertEqual(acc["route"], "nation")
+            self.assertEqual(h.server.sidecar_store.get_overrides_for("cc"), {sid: "nation"})
+            acc, raw = _send(h, "$route reset", sid)
+            self.assertIn("已清除 session 含 session b6ceb46d 的标题 · b6ceb46d 的 route override", self._receipt_text(raw))
+            self.assertEqual(acc["route"], "claude")
+            self.assertEqual(h.server.sidecar_store.get_overrides_for("cc"), {})
 
     def test_receipt_both_miss_shows_uuid8_only(self):
         """③ 双未命中 → uuid8 原样，session id 后不接身份分隔/标题括号。"""

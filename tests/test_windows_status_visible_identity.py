@@ -82,7 +82,7 @@ class VisibleStatusIdentityTests(unittest.TestCase):
                'strategies': [{'client_token': 'cc', 'route_id': 'r1'}]}
         rc, out, err, _ = self.run_status(data=data, cfg=cfg)
         self.assertEqual(rc, 0, err)
-        self.assertIn('r1(cc) sonnet', out)
+        self.assertIn('r1-sonnet', out)
 
     def test_visible_cooldown_supply_identity_still_fail_closed(self):
         data = {'supplies': [{'id': '0'}], 'routes': [], 'strategies': [],
@@ -117,7 +117,7 @@ class VisibleStatusIdentityTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(out, '')
         self.assertIn('status_sensitive_conflict', err)
-        self.assertIn('0(cc) sonnet', baseline)
+        self.assertIn('0-sonnet', baseline)
 
     def test_visible_session_route_still_fails_closed(self):
         sessions = {'sessions': {'session1': session(route='0')}, 'truncated': False, 'log_missing': False}
