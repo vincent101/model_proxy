@@ -23,13 +23,13 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == "nt" and os.environ.get("MODEL_PROXY_RUN_NATIVE_LIFECYCLE") == "1",
                      "requires opted-in native Windows lifecycle environment with working WMI")
 class NativeLifecycleDiagnosticTests(unittest.TestCase):
-    def test_owned_project_on_status_off_twice(self):
+    def test_owned_project_on_status_restart_off_twice(self):
         from core.cli import windows_control as wc
         # Load the helper before instrumenting Popen: its ownership contract
         # intentionally requires the original native Popen class.
         from core.cli import windows_command_line  # noqa: F401
         from core.runtime_paths import DEFAULTS
-        from core import platform_windows as win
+        from core import claudian_titles, platform_windows as win, session_identity
 
         vendor = str(ROOT / "vendor" / "mtsso_keeper")
         sys.path.insert(0, vendor)
@@ -78,22 +78,42 @@ class NativeLifecycleDiagnosticTests(unittest.TestCase):
             env = {"HOME": str(temp_root), "USERPROFILE": str(temp_root),
                    "LOCALAPPDATA": str(temp_root), "MODEL_PROXY_CONFIG": str(config)}
             try:
-                with patch.dict(os.environ, env), patch.object(wc.subprocess, "Popen", side_effect=capture_owned):
+                # Already-imported status loaders retain their default directories.
+                with (patch.dict(os.environ, env),
+                      patch.object(wc.subprocess, "Popen", side_effect=capture_owned),
+                      patch.object(session_identity, "DEFAULT_SESSIONS_DIR", temp_root / "cc-sessions"),
+                      patch.object(session_identity, "DEFAULT_CODEX_SESSIONS_DIR", temp_root / "codex-sessions"),
+                      patch.object(claudian_titles, "DEFAULT_CLAUDIAN_SESSIONS_DIR", temp_root / "claudian-sessions")):
                     os.environ.pop("MODEL_PROXY_PORT", None)
                     os.environ.pop("MODEL_PROXY_PROVIDER_SETTINGS", None)
                     for cycle in (1, 2):
+                        previous_count = len(owned)
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         rc = control.on()
                         self.assertEqual(rc, 0, f"cycle {cycle} on: {err.getvalue()}")
                         self.assertIn("started and verified", out.getvalue())
-                        self.assertEqual(len(owned), cycle)
-                        self.assertIsNone(owned[-1].poll())
+                        self.assertEqual(len(owned), previous_count + 1)
+                        old = owned[-1]
+                        self.assertIsNone(old.poll())
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         self.assertEqual(control.status(), 0, err.getvalue())
                         self.assertIn("running and verified", out.getvalue())
                         out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
+                        rc = control.restart()
+                        self.assertEqual(rc, 0, f"cycle {cycle} restart: {err.getvalue()}")
+                        self.assertIn("started and verified", out.getvalue())
+                        self.assertEqual(len(owned), previous_count + 2)
+                        self.assertIsNotNone(old.poll())
+                        new = owned[-1]
+                        self.assertNotEqual(new.pid, old.pid)
+                        self.assertIsNone(new.poll())
+                        out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
+                        self.assertEqual(control.status(), 0, err.getvalue())
+                        self.assertRegex(out.getvalue(), rf"\bpid {new.pid}\b")
+                        self.assertIn("running and verified", out.getvalue())
+                        out.seek(0); out.truncate(0); err.seek(0); err.truncate(0)
                         self.assertEqual(control.off(), 0, err.getvalue())
-                        owned[-1].wait(timeout=15)
+                        new.wait(timeout=15)
             finally:
                 # These are only Popen handles from this temporary test project.
                 for child in owned:
