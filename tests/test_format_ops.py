@@ -1060,6 +1060,18 @@ class TestFormatActiveSessions(unittest.TestCase):
         # 分布降序：sonnet(60%) 在 opus(40%) 前
         self.assertLess(joined.index("sonnet/"), joined.index("opus/kimi"))
 
+    def test_unselected_supply_shows_tier_and_keeps_percentage(self):
+        sessions = {"abc12345-xxxx": self._make_agg(
+            n=12, fail=7, fo=8,
+            chains={("haiku", ""): 6,
+                    ("haiku", "ds-flash-frdy-3339"): 5,
+                    ("haiku", "ds-flash-frdy-2023"): 1})}
+        output = "\n".join(_format_active_sessions(self._make_result(sessions)))
+        self.assertIn("haiku/unselected(50%)  haiku/ds-flash-frdy-3339(42%)  haiku/ds-flash-frdy-2023(8%)", output)
+        self.assertIn("n=12", output)
+        self.assertIn("fail=7", output)
+        self.assertIn("fo=8", output)
+
     def test_none_bucket_shown_as_none(self):
         """(none) 桶显示为 (none)。"""
         sessions = {"(none)": self._make_agg(

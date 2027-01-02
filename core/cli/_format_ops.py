@@ -853,12 +853,12 @@ def _format_active_sessions(result: dict, cfg: dict | None = None,
             row_cells.append([id_str, state, "n=0", "fail=0", "", ts_str,
                               tags_seg, "200（仅 $route)"])
         else:
-            # 窗口内链路分布：tier/supply(pct%)，按次数降序；链路间两个空格
+            # 窗口内链路分布；未选中供给的请求保留原占比，只替换显示标签。
             chains = sorted(agg["chains"].items(), key=lambda kv: -kv[1])
             chain_parts = []
             for (tier, supply), cnt in chains:
                 pct = round(cnt / agg["n"] * 100) if agg["n"] else 0
-                chain_parts.append(f"{tier}/{supply}({pct}%)")
+                chain_parts.append(f"{tier}/{supply or 'unselected'}({pct}%)")
             # 200 是绝大多数、属噪声；非 200 是 FAIL 证据，留在行尾
             status_part = f"  {agg['last_status']}" if agg["last_status"] != "200" else ""
             row_cells.append([id_str, state, f"n={agg['n']}", f"fail={agg['fail']}",
